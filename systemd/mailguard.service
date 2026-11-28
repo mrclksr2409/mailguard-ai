@@ -1,0 +1,31 @@
+[Unit]
+Description=mailguard-ai – KI-gestützter IMAP-Spamfilter
+Documentation=https://github.com/mrclksr2409/mailguard-ai
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mailguard
+Group=mailguard
+EnvironmentFile=-/etc/mailguard/mailguard.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/mailguard/venv/bin/mailguard run
+Restart=on-failure
+RestartSec=30
+TimeoutStopSec=30
+
+# Hardening (works in unprivileged LXC with nesting=1)
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/mailguard /var/log/mailguard
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

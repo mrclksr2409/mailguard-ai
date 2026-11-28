@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mailguard-ai"
+dynamic = ["version"]
+description = "AI-assisted IMAP spam and phishing filter"
+requires-python = ">=3.11"
+dependencies = [
+    "imapclient>=3.0",
+    "dkimpy>=1.1",
+    "pyspf>=2.0.14",
+    "dnspython>=2.4",
+    "httpx>=0.27",
+    "anthropic>=2.0",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=7", "cryptography"]
+
+[project.scripts]
+mailguard = "mailguard.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["app"]
+
+[tool.setuptools.dynamic]
+version = {attr = "mailguard.__version__"}
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["app"]

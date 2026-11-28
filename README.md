@@ -1,0 +1,381 @@
+# mailguard-ai
+
+KI-gestützter Spam- und Phishing-Filter für beliebige IMAP-Postfächer – als LXC-Container auf Proxmox VE.
+
+**Installation** (in der Proxmox-Shell als root):
+
+```bash
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/mrclksr2409/mailguard-ai/main/create-lxc.sh)"
+```
+
+Eine feste Version installieren (empfohlen, sobald es Releases gibt):
+
+```bash
+MG_REF=v0.1.0 bash -c "$(curl -fsSL https://raw.githubusercontent.com/mrclksr2409/mailguard-ai/v0.1.0/create-lxc.sh)"
+```
+
+> **Status: Version 0.1 – frühe Testphase.** Neue Postfächer laufen standardmäßig im **Dry-Run**:
+> Es wird nur bewertet und geloggt, nichts verschoben. Erst wenn die Ergebnisse passen,
+> `dry_run = false` setzen.
+
+---
+
+## Inhalt
+
+1. [Funktionsweise](#funktionsweise)
+2. [Installation](#installation)
+3. [Konfiguration](#konfiguration)
+4. [Betrieb und CLI](#betrieb-und-cli)
+5. [Lernen aus Korrekturen](#lernen-aus-korrekturen)
+6. [Updates](#updates)
+7. [Datenschutz und Sicherheit](#datenschutz-und-sicherheit)
+8. [Troubleshooting](#troubleshooting)
+9. [Entwicklung](#entwicklung)
+
+---
+
+## Funktionsweise
+
+mailguard arbeitet **nachgelagert**: Mails werden ganz normal von deinem Provider zugestellt.
+mailguard überwacht die Postfächer per IMAP (IDLE, Polling als Fallback), bewertet jede neue
+Mail und verschiebt Spam und Phishing in eigene Ordner. Dadurch funktioniert es mit jedem
+Provider, der IMAP anbietet (IONOS, Microsoft 365 mit IMAP, eigener Mailserver …).
+
+```
+IMAP-Postfächer ──► Stufe 1: technische Prüfungen (lokal, ohne KI)
+                         │
+                 eindeutig?  ── ja ──► Aktion
+                         │ nein (Grauzone)
+                         ▼
+                    Stufe 2: KI-Analyse ──► Entscheidung ──► Aktion
+```
+
+**Stufe 1 – technische Prüfungen**
+
+| Prüfung | Was geprüft wird |
+|---|---|
+| Authentication-Results | Ergebnisse deines Providers (nur vom konfigurierten `trusted_authserv_id`) |
+| SPF | eigene Prüfung der ersten externen Absender-IP, falls kein Provider-Ergebnis vorliegt |
+| DKIM | Signaturprüfung und Alignment der Signatur-Domain zur `From`-Domain |
+| DMARC | Policy der Absender-Domain, Alignment von SPF/DKIM |
+| ARC | gleicht DMARC-Fehler bei Weiterleitungen aus (nur bei vertrauenswürdigen Sealern) |
+| Header | `Reply-To`/`Return-Path`-Abweichungen, Display-Name-Spoofing, `Message-ID`, `Date` |
+| Lookalike | Tippfehler-, Homoglyph- und IDN-Domains, die eigene Domains oder bekannte Marken imitieren |
+| DNSBL/URIBL | Absender-IP und Link-Domains gegen Blocklisten (z. B. Spamhaus) |
+| URLs | Linktext ≠ Linkziel, URL-Shortener, IP-Adressen als Ziel, optional sehr junge Domains (RDAP) |
+| Anhänge | ausführbare Dateien, doppelte Endungen, Makro-Office, HTML-Anhänge, verschlüsselte Archive |
+| Listen | Allow-/Blocklist aus Config und gelernten Einträgen |
+
+Jede Prüfung vergibt Punkte (positiv = verdächtig, negativ = vertrauenswürdig).
+
+**Stufe 2 – KI-Analyse**
+
+Nur Mails in der **Grauzone** (Default: Score 3 bis 8) gehen an die KI. Eindeutige Fälle
+(z. B. DMARC-Fail bei `p=reject`, mehrere DNSBL-Treffer, Allowlist) werden ohne API-Aufruf
+entschieden – das spart Kosten und reduziert, welche Inhalte das Haus verlassen.
+
+Unterstützte Anbieter: **IONOS AI Model Hub**, **OpenAI**, **Anthropic (Claude)** und alles mit
+OpenAI-kompatibler API (**Ollama**, vLLM, LM Studio). Fällt die KI aus oder ist das Tageslimit
+erreicht, entscheidet allein Stufe 1 – keine Mail bleibt hängen.
+
+**Entscheidung**
+
+| Score | Ergebnis | Standard-Aktion |
+|---|---|---|
+| `< 3` | Ham | bleibt im Posteingang |
+| `3 – 8` | Verdacht | Ordner `Verdacht` |
+| `≥ 8` | Spam | Ordner `Spam` |
+| KI sagt „Phishing“ mit hoher Confidence, oder Spam mit Phishing-Merkmalen | Phishing | Ordner `Phishing` |
+
+Zusätzlich werden IMAP-Keywords gesetzt (`$MailguardSpam`, `$MailguardScore_9` …). Jede
+Entscheidung wird mit allen Begründungen in der Datenbank und im Log festgehalten.
+
+---
+
+## Installation
+
+### Voraussetzungen
+
+- Proxmox VE 8 oder neuer
+- Internetzugang für den Container (IMAPS 993, DNS, HTTPS zur KI-API)
+- Eingehende Ports sind **nicht** nötig
+
+### Mit dem Einzeiler
+
+Der Befehl oben startet ein Menü:
+
+- **Standard-Installation** – empfohlene Einstellungen, nur Root-Passwort/SSH-Key werden abgefragt
+- **Erweiterte Installation** – CT-ID, Hostname, Storage, Disk, RAM, Cores, Netzwerk, VLAN, DNS einzeln
+- **Abbrechen**
+
+Das Skript lädt bei Bedarf das aktuelle Debian-Template (13, sonst 12), legt einen
+**unprivilegierten** Container mit `nesting=1` und Autostart an, klont das Repository nach
+`/opt/mailguard` und führt `install.sh` aus. Die ausführliche Ausgabe landet in
+`/tmp/mailguard-install-<ctid>.log` auf dem Host. Schlägt ein Schritt fehl, fragt das Skript,
+ob der halbfertige Container wieder entfernt werden soll.
+
+Standardwerte: Hostname `mailguard`, 8 GB Disk, 1024 MB RAM, 512 MB Swap, 2 Cores,
+Bridge `vmbr0`, DHCP.
+
+### Automatisiert (ohne Rückfragen)
+
+```bash
+MG_NONINTERACTIVE=1 MG_CTID=150 MG_IP=192.168.1.50/24 MG_GW=192.168.1.1 MG_DNS="192.168.1.1" \
+MG_SSH_KEY=/root/.ssh/id_ed25519.pub \
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/mrclksr2409/mailguard-ai/main/create-lxc.sh)"
+```
+
+| Variable | Bedeutung | Default |
+|---|---|---|
+| `MG_REF` | Branch oder Tag | `main` |
+| `MG_REPO` | Repository-URL (für Forks) | dieses Repo |
+| `MG_CTID` | Container-ID | nächste freie |
+| `MG_HOSTNAME` | Hostname | `mailguard` |
+| `MG_STORAGE` / `MG_TEMPLATE_STORAGE` | Storage für Rootfs / Templates | `local-lvm` / `local` |
+| `MG_DISK` / `MG_RAM` / `MG_SWAP` / `MG_CORES` | Ressourcen (GB / MB / MB / Anzahl) | `8` / `1024` / `512` / `2` |
+| `MG_BRIDGE` / `MG_IP` / `MG_GW` / `MG_VLAN` | Netzwerk (`MG_IP=dhcp` oder CIDR) | `vmbr0` / `dhcp` |
+| `MG_DNS` | DNS-Server (Leerzeichen-getrennt) | wie Host |
+| `MG_PASSWORD` / `MG_SSH_KEY` | Root-Passwort / SSH-Key (Inhalt oder Pfad) | – |
+| `MG_TEMPLATE` | festes Template, z. B. `debian-12-standard_12.7-1_amd64.tar.zst` | automatisch |
+| `MG_CLEANUP_ON_FAIL=1` | halbfertigen Container bei Fehler entfernen | behalten |
+
+### Privates Repository
+
+Mit einem Fine-grained Token (nur Lesezugriff auf dieses Repo):
+
+```bash
+export GITHUB_TOKEN=github_pat_xxx
+bash -c "$(curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" https://raw.githubusercontent.com/mrclksr2409/mailguard-ai/main/create-lxc.sh)"
+```
+
+Der Token wird nur für den Abruf und das Klonen genutzt und **nicht** im Container gespeichert.
+
+### Manuelle Installation / Neuinstallation
+
+In einem bestehenden Debian-12/13-System oder Container:
+
+```bash
+apt install -y git
+git clone https://github.com/mrclksr2409/mailguard-ai /opt/mailguard
+bash /opt/mailguard/install.sh
+```
+
+`install.sh` legt den Service-User `mailguard`, das virtualenv `/opt/mailguard/venv`, die
+systemd-Unit und den Befehl `mailguard` an. Vorhandene Konfiguration und Datenbank bleiben erhalten.
+
+---
+
+## Konfiguration
+
+Nach der Installation im Container (`pct enter <ctid>`):
+
+```bash
+nano /etc/mailguard/config.ini       # Postfächer, KI-Provider, Prüfungen
+nano /etc/mailguard/mailguard.env    # Passwörter und API-Keys
+mailguard check-config               # prüft Config, IMAP-Login, DNS und KI
+systemctl restart mailguard
+```
+
+Alle Optionen sind in [`config/config.example.ini`](config/config.example.ini) kommentiert.
+
+### Secrets
+
+Passwörter und API-Keys gehören in `/etc/mailguard/mailguard.env` (Rechte `600`) und werden in der
+`config.ini` mit `${NAME}` referenziert:
+
+```ini
+# /etc/mailguard/mailguard.env
+MAILGUARD_PW_PRIVAT=mein-imap-passwort
+MAILGUARD_LLM_KEY=sk-...
+```
+
+```ini
+# /etc/mailguard/config.ini
+[mailbox:privat]
+password = ${MAILGUARD_PW_PRIVAT}
+```
+
+### Minimalbeispiel
+
+```ini
+[general]
+dry_run = true
+
+[llm]
+provider = ionos
+model = <Modellname aus dem IONOS AI Model Hub>
+base_url = <OpenAI-kompatible Base-URL laut IONOS-Doku>
+api_key = ${MAILGUARD_LLM_KEY}
+
+[checks]
+trusted_authserv_id = <erstes Wort deines Authentication-Results-Headers>
+protected_domains = meine-domain.de
+protected_names = Max Mustermann
+
+[mailbox:privat]
+host = imap.ionos.de
+username = ich@meine-domain.de
+password = ${MAILGUARD_PW_PRIVAT}
+watch_folders = INBOX
+learn_spam_folder = Spam-Lernen
+dry_run = true
+```
+
+### KI-Anbieter
+
+| `provider` | `model` | `base_url` | `api_key` |
+|---|---|---|---|
+| `ionos` | Modellname laut IONOS AI Model Hub | OpenAI-kompatible URL laut IONOS-Doku | IONOS-Token |
+| `openai` | z. B. `gpt-4o-mini` | leer | OpenAI-Key |
+| `anthropic` | z. B. `claude-opus-5-5` oder ein günstigeres Claude-Modell | leer | Anthropic-Key |
+| `openai_compatible` | z. B. `llama3.1:8b` | z. B. `http://192.168.1.20:11434/v1` (Ollama) | meist leer |
+| `none` | – | – | – (nur Stufe 1, Grauzone = Verdacht) |
+
+Die KI muss ein JSON-Objekt nach festem Schema zurückgeben; Antworten, die nicht passen, werden
+verworfen (dann gilt nur Stufe 1). Tages- und Token-Limits: `daily_request_limit`, `daily_token_limit`.
+
+### `trusted_authserv_id` herausfinden
+
+Öffne den Quelltext einer empfangenen Mail und suche den obersten Header
+`Authentication-Results:`. Das erste Wort danach (vor dem Semikolon) ist die authserv-id,
+z. B. `Authentication-Results: mx.example.net; spf=pass …` → `mx.example.net`.
+Ohne diesen Wert prüft mailguard SPF/DKIM selbst.
+
+### Scoring anpassen
+
+```ini
+[scoring]
+ham_below = 3
+spam_from = 8
+llm_weight = 6
+phishing_confidence = 0.8
+
+[weights]
+dnsbl = 1.5     ; DNSBL-Treffer stärker gewichten
+headers = 0.5
+```
+
+---
+
+## Betrieb und CLI
+
+```bash
+systemctl status mailguard
+journalctl -u mailguard -f            # Live-Log mit jeder Entscheidung
+```
+
+| Befehl | Zweck |
+|---|---|
+| `mailguard check-config` | Config prüfen, IMAP-Login, DNS und KI-Verbindung testen (`--notify`: Testbenachrichtigung) |
+| `mailguard test <datei.eml>` | eine Mail offline bewerten und Begründung ausgeben (`--no-llm`, `--force-llm`, `--json`) |
+| `mailguard recent [-v]` | zuletzt bewertete Mails (mit `-v` inkl. Begründungen) |
+| `mailguard stats [--days 7]` | Anzahl Ham/Verdacht/Spam/Phishing, KI-Aufrufe, Tokens, Kostenschätzung |
+| `mailguard list allow\|block` | Allow-/Blocklist anzeigen |
+| `mailguard allow add\|remove <adresse\|domain>` | Allowlist pflegen |
+| `mailguard block add\|remove <adresse\|domain>` | Blocklist pflegen |
+| `mailguard rescan <postfach> --days N` | Mails der letzten N Tage erneut bewerten (`--force`, `--dry-run`) |
+| `mailguard update [tag]` | Update (siehe unten) |
+| `mailguard backup <datei>` | Datenbank sichern |
+
+Eine Mail als `.eml` erhältst du in den meisten Mailprogrammen über „Speichern unter“ oder
+„Quelltext anzeigen“.
+
+### Benachrichtigungen
+
+Bei Phishing (oder auch Spam/Verdacht) kann mailguard benachrichtigen: Webhook (auch
+Home Assistant), ntfy, Gotify oder E-Mail – siehe Abschnitt `[notify]` der Beispielkonfiguration.
+Benachrichtigungen enthalten nur Absender, Betreff, Score und die KI-Begründung, nie den Mailtext.
+
+---
+
+## Lernen aus Korrekturen
+
+- **Fehlalarm:** Verschiebst du eine Mail aus `Spam`, `Phishing` oder `Verdacht` zurück in den
+  Posteingang, wird der Absender als vertrauenswürdig gelernt (Allowlist).
+- **Spam nicht erkannt:** Verschiebst du eine Mail in den Ordner `Spam-Lernen`
+  (`learn_spam_folder`), wird die Absenderadresse geblockt und die Mail nach `Spam` verschoben.
+- Gelernte Einträge: `mailguard list allow|block`, entfernen mit `mailguard allow remove …`.
+
+Allowlist-Einträge greifen nur, wenn die Absender-Authentifizierung (SPF/DKIM/DMARC) nicht
+fehlschlägt – eine gefälschte Mail mit vertrauenswürdiger Adresse kommt also nicht durch.
+
+---
+
+## Updates
+
+Im Container:
+
+```bash
+mailguard update            # neuester Stand des installierten Branches
+mailguard update v0.2.0     # gezielt auf ein Release wechseln
+```
+
+Das Update holt den Code von GitHub, sichert die Datenbank nach `/var/lib/mailguard/backups/`
+(die letzten 10 bleiben erhalten), aktualisiert die Python-Abhängigkeiten, führt
+Datenbank-Migrationen aus und startet den Dienst neu. Schlägt etwas fehl, wird automatisch die
+vorherige Version wiederhergestellt. `config.ini` und Datenbank werden **nie** überschrieben; neue
+Optionen erscheinen in `config.example.ini`, und `mailguard check-config` weist auf sie hin.
+
+Releases werden als Git-Tags gepflegt (`v0.1.0`, `v0.2.0` …). Für den produktiven Einsatz ein
+Tag statt `main` verwenden.
+
+---
+
+## Datenschutz und Sicherheit
+
+- Container unprivilegiert, Dienst läuft als eigener User `mailguard` mit systemd-Härtung
+- Keine eingehenden Ports, nur ausgehend IMAPS, DNS und HTTPS
+- TLS-Zertifikatsprüfung für IMAP und APIs immer aktiv; unverschlüsselte IMAP-Verbindungen werden abgelehnt
+- Secrets nie im Log; Mailinhalte nur auf Log-Level `DEBUG`
+- An die KI gehen nur Betreff, Absendername und -domain, eine kompakte Zusammenfassung der
+  technischen Prüfung und der Text (gekürzt auf `max_body_chars`, optional pseudonymisiert:
+  E-Mail-Adressen, Telefonnummern und IBANs werden durch Platzhalter ersetzt). **Keine Anhänge,
+  keine vollständigen Header.**
+- Der Mailtext wird der KI als nicht vertrauenswürdige Daten übergeben (Schutz gegen
+  Prompt-Injection); Anweisungen im Mailtext werden ignoriert.
+- Die Datenbank enthält nur Metadaten und Bewertungen, keine Mailinhalte; Aufbewahrung
+  `retention_days` (Default 90 Tage)
+- Bei externen KI-Anbietern Auftragsverarbeitung/AVV prüfen. IONOS (Rechenzentren in
+  Deutschland) ist für geschäftliche Postfächer der naheliegende Default; maximale Datenhoheit
+  bietet ein lokales Modell über `openai_compatible` (z. B. Ollama).
+
+---
+
+## Troubleshooting
+
+| Problem | Lösung |
+|---|---|
+| `check-config`: „Umgebungsvariable … nicht gesetzt“ | Variable in `/etc/mailguard/mailguard.env` eintragen (`NAME=wert`) |
+| IMAP-Login schlägt fehl | Host/Port/Benutzer prüfen; bei Microsoft 365 muss IMAP mit Basic-Auth erlaubt sein |
+| Ordner `INBOX` existiert nicht | `check-config` listet die vorhandenen Ordnernamen – exakt so in `watch_folders` übernehmen |
+| Spamhaus-Warnung „verweigert die Abfrage“ | Spamhaus blockt öffentliche Resolver (1.1.1.1, 8.8.8.8, 9.9.9.9). Eigenen Resolver (z. B. Unbound) nutzen oder Spamhaus aus `dnsbl_lists` entfernen |
+| Keywords werden nicht gesetzt | manche Server erlauben keine eigenen Keywords – `set_flags = false` |
+| Viele Fehlalarme | im Dry-Run mit `mailguard recent -v` die Begründungen ansehen, Gewichte unter `[weights]` anpassen, `trusted_authserv_id` setzen |
+| KI-Antworten werden verworfen | Modell zu klein oder ohne JSON-Modus; anderes Modell wählen oder `max_output_tokens` erhöhen |
+| Dienst startet nicht | `journalctl -u mailguard -e` und `mailguard check-config` |
+| Dienst scheitert mit „namespace“-Fehlern | Container braucht `nesting=1` (Proxmox: Optionen → Features) |
+
+---
+
+## Entwicklung
+
+```bash
+python3 -m venv .venv && . .venv/bin/activate
+pip install -e ".[test]"
+pytest
+```
+
+Projektstruktur:
+
+```
+create-lxc.sh            Proxmox-Host: Container anlegen und installieren
+install.sh               Container: Installation
+update.sh                Container: Update
+app/mailguard/           Anwendung (checks/ = Stufe 1, llm/ = Stufe 2)
+config/                  Beispielkonfiguration
+systemd/                 systemd-Unit
+tests/                   Tests mit Beispiel-Mails (tests/samples/*.eml)
+```
+
+Neue Prüfungen: Modul in `app/mailguard/checks/` mit `NAME` und `check(msg, ctx) -> CheckResult`
+anlegen und in `checks/__init__.py` registrieren.

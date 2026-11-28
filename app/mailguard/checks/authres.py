@@ -1,0 +1,88 @@
+"""Evaluate Authentication-Results headers written by the trusted provider.
+
+Only the topmost header whose authserv-id matches ``trusted_authserv_id`` is
+used; anything else could have been forged by the sender. The parsed results
+are put into ``ctx.state['authres']`` for the SPF/DKIM/DMARC/ARC checks.
+"""
+
+from __future__ import annotations
+
+import re
+
+from mailguard.checks import CheckContext, CheckResult
+
+NAME = "authres"
+
+_COMMENT_RE = re.compile(r"\([^()]*\)")
+
+
+def _strip_comments(value: str) -> str:
+    prev = None
+    while prev != value:
+        prev = value
+        value = _COMMENT_RE.sub(" ", value)
+    return value
+
+
+def parse_authres(value: str) -> tuple[str, list[dict]]:
+    """Parse one Authentication-Results header into (authserv_id, [results])."""
+    value = " ".join(_strip_comments(value).split())
+    parts = [p.strip() for p in value.split(";")]
+    authserv = parts[0].split()[0].lower() if parts and parts[0] else ""
+    results = []
+    for part in parts[1:]:
+        if not part or "=" not in part:
+            continue
+        tokens = part.split()
+        method, _, result = tokens[0].partition("=")
+        entry = {"method": method.lower(), "result": result.lower().strip('"')}
+        for tok in tokens[1:]:
+            if "=" in tok:
+                k, _, v = tok.partition("=")
+                entry[k.lower()] = v.strip('"').lower()
+        results.append(entry)
+    return authserv, results
+
+
+def check(msg, ctx: CheckContext) -> CheckResult:
+    res = CheckResult(NAME)
+    trusted = ctx.config.checks.trusted_authserv_id.lower()
+    if not trusted:
+        res.skipped = True
+        res.info("Kein trusted_authserv_id konfiguriert – Provider-Header werden ignoriert")
+        return res
+
+    for header in msg.headers("Authentication-Results"):
+        authserv, results = parse_authres(header)
+        if authserv != trusted:
+            continue
+        parsed: dict = {"spf": None, "dkim": [], "dmarc": None, "arc": None}
+        for r in results:
+            m = r["method"]
+            if m == "spf":
+                domain = r.get("smtp.mailfrom", "")
+                if "@" in domain:
+                    domain = domain.rsplit("@", 1)[1]
+                parsed["spf"] = {"result": r["result"], "domain": domain or r.get("smtp.helo", "")}
+            elif m == "dkim":
+                d = r.get("header.d") or r.get("header.i", "").lstrip("@").split("@")[-1]
+                parsed["dkim"].append({"result": r["result"], "domain": d})
+            elif m == "dmarc":
+                parsed["dmarc"] = {"result": r["result"], "domain": r.get("header.from", "")}
+            elif m == "arc":
+                parsed["arc"] = {"result": r["result"]}
+        ctx.state["authres"] = parsed
+        summary = []
+        if parsed["spf"]:
+            summary.append(f"spf={parsed['spf']['result']}")
+        for d in parsed["dkim"]:
+            summary.append(f"dkim={d['result']}" + (f"({d['domain']})" if d["domain"] else ""))
+        if parsed["dmarc"]:
+            summary.append(f"dmarc={parsed['dmarc']['result']}")
+        if parsed["arc"]:
+            summary.append(f"arc={parsed['arc']['result']}")
+        res.info(f"Authentication-Results von {trusted}: {', '.join(summary) or 'leer'}")
+        return res
+
+    res.info(f"Kein Authentication-Results-Header von {trusted} gefunden – eigene Prüfung")
+    return res

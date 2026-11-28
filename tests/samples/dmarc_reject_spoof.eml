@@ -1,0 +1,14 @@
+Return-Path: <spoof@attacker.example>
+Received: from relay.attacker.example (relay.attacker.example [198.51.100.200])
+	by mx.test.local with ESMTP id q1
+	for <ich@firma.de>; Wed, 04 Nov 2026 10:00:00 +0100
+Authentication-Results: mx.test.local; spf=pass smtp.mailfrom=attacker.example; dkim=none; dmarc=fail header.from=bank.example
+From: Bank Example <service@bank.example>
+To: ich@firma.de
+Subject: Sicherheitsmitteilung
+Date: Wed, 04 Nov 2026 09:59:00 +0100
+Message-ID: <q1@attacker.example>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Bitte melden Sie sich an, um Ihr Konto zu bestaetigen.

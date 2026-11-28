@@ -1,0 +1,21 @@
+Return-Path: <bounce@news.example.org>
+Received: from mail.example.org (mail.example.org [203.0.113.10])
+	by mx.test.local with ESMTPS id abc123
+	for <ich@firma.de>; Mon, 02 Nov 2026 09:00:01 +0100
+Authentication-Results: mx.test.local; spf=pass smtp.mailfrom=news.example.org; dkim=pass header.d=example.org header.s=sel1; dmarc=pass header.from=example.org
+From: Example Verein <info@example.org>
+To: ich@firma.de
+Subject: Einladung zur Mitgliederversammlung
+Date: Mon, 02 Nov 2026 09:00:00 +0100
+Message-ID: <20261102090000.12345@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 8bit
+
+Liebe Mitglieder,
+
+wir laden herzlich zur Mitgliederversammlung am 20. November um 19 Uhr ein.
+Die Tagesordnung findet ihr unter https://www.example.org/versammlung.
+
+Viele Grüße
+Der Vorstand

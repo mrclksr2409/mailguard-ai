@@ -1,0 +1,27 @@
+Return-Path: <x@mailer.paypa1-secure.com>
+Received: from unknown (unknown [198.51.100.77])
+	by mx.test.local with ESMTP id zz99
+	for <ich@firma.de>; Tue, 03 Nov 2026 03:12:00 +0100
+Authentication-Results: mx.test.local; spf=fail smtp.mailfrom=paypa1-secure.com; dkim=none; dmarc=none header.from=paypa1-secure.com
+From: "PayPal Service" <service@paypa1-secure.com>
+Reply-To: paypal.support.team@gmail.com
+To: ich@firma.de
+Subject: Ihr Konto wurde eingeschränkt - sofort handeln!
+Date: Tue, 03 Nov 2026 03:11:00 +0100
+Message-ID: <abc@paypa1-secure.com>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="BOUNDARY"
+
+--BOUNDARY
+Content-Type: text/html; charset=utf-8
+
+<html><body><p>Sehr geehrter Kunde,</p>
+<p>Ihr Konto wurde wegen verdaechtiger Aktivitaet eingeschraenkt. Bestaetigen Sie innerhalb von 24 Stunden Ihre Daten:</p>
+<p><a href="http://192.0.2.44/paypal/login.php">https://www.paypal.com/signin</a></p>
+</body></html>
+--BOUNDARY
+Content-Type: text/html; name="Rechnung.pdf.html"
+Content-Disposition: attachment; filename="Rechnung.pdf.html"
+
+<html><body><form action="http://192.0.2.44/steal"></form></body></html>
+--BOUNDARY--

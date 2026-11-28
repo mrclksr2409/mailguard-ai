@@ -1,0 +1,12 @@
+# Changelog
+
+## v0.1.0 – erste Testversion
+
+- IMAP-Collector für beliebig viele Postfächer (IDLE mit Polling-Fallback, UIDVALIDITY/UID-Tracking, Reconnect)
+- Stufe 1: Authentication-Results, SPF, DKIM, DMARC, ARC, Header-Anomalien, Lookalike-Domains, DNSBL/URIBL, URLs, Anhänge, Allow-/Blocklisten
+- Stufe 2: KI-Analyse nur in der Grauzone – IONOS, OpenAI, Anthropic, OpenAI-kompatibel (Ollama u. a.), mit Tageslimits, Pseudonymisierung und Prompt-Injection-Schutz
+- Aktionen: verschieben, IMAP-Keywords, optional Betreff-Präfix, Dry-Run als Default
+- Lernen aus Korrekturen (zurückverschobene Mails, Lernordner)
+- Benachrichtigungen per Webhook/Home Assistant, ntfy, Gotify, E-Mail
+- CLI: check-config, test, recent, stats, list/allow/block, rescan, update, backup
+- Deployment: create-lxc.sh (Einzeiler auf dem Proxmox-Host), install.sh, update.sh mit Datenbank-Backup und Rollback

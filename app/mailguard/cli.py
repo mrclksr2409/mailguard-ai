@@ -1,0 +1,501 @@
+"""Command line interface: ``mailguard <command>``."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+from mailguard import __version__
+from mailguard.config import DEFAULT_CONFIG_PATH, DEFAULT_ENV_PATH, Config, ConfigError, load_config, \
+    load_env_file, missing_example_keys
+from mailguard.engine import VERDICT_LABELS
+from mailguard.logsetup import setup_logging
+
+MAILGUARD_HOME = os.environ.get("MAILGUARD_HOME", "/opt/mailguard")
+
+GREEN, RED, YELLOW, BOLD, RESET = "\033[32m", "\033[31m", "\033[33m", "\033[1m", "\033[0m"
+
+
+def _color(enabled: bool):
+    def c(code: str, text: str) -> str:
+        return f"{code}{text}{RESET}" if enabled else text
+    return c
+
+
+C = _color(sys.stdout.isatty())
+
+
+def ok(msg: str) -> None:
+    print(f"  {C(GREEN, '✓')} {msg}")
+
+
+def fail(msg: str) -> None:
+    print(f"  {C(RED, '✗')} {msg}")
+
+
+def warn(msg: str) -> None:
+    print(f"  {C(YELLOW, '!')} {msg}")
+
+
+def _load(args, check_secrets: bool = True) -> Config:
+    load_env_file(args.env_file)
+    try:
+        return load_config(args.config, check_secrets=check_secrets)
+    except ConfigError as exc:
+        print(C(RED, "Konfiguration fehlerhaft:"), file=sys.stderr)
+        for p in exc.problems:
+            print(f"  - {p}", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def _services(cfg: Config, with_llm: bool = True):
+    import httpx
+
+    from mailguard.collector import Services
+    from mailguard.db import open_database
+    from mailguard.dnsutil import DNSClient
+    from mailguard.llm import LLMGate, create_provider
+    from mailguard.notify import Notifier
+
+    db = open_database(cfg.general.database)
+    dns = DNSClient(cfg.general.dns_servers, cfg.general.dns_timeout)
+    provider = create_provider(cfg.llm) if with_llm else None
+    llm = LLMGate(cfg.llm, provider, db)
+    notifier = Notifier(cfg.notify) if cfg.notify.enabled else None
+    http_client = httpx.Client(timeout=10.0) if cfg.checks.rdap_young_domain_days else None
+    return Services(cfg, db, dns, llm, notifier, http_client)
+
+
+# -- commands -----------------------------------------------------------------
+
+def cmd_run(args) -> int:
+    cfg = _load(args)
+    setup_logging(cfg.general.log_level, cfg.general.log_format, cfg.general.log_file,
+                  journald=bool(os.environ.get("JOURNAL_STREAM")))
+    log = logging.getLogger("mailguard")
+    if not cfg.mailboxes:
+        log.error("Keine Postfächer konfiguriert ([mailbox:<name>]-Abschnitte in %s)", cfg.path)
+        return 2
+    from mailguard.collector import Collector
+
+    services = _services(cfg)
+    collector = Collector(services)
+
+    def handle_signal(signum, _frame):
+        log.info("Signal %s empfangen – beende", signal.Signals(signum).name)
+        collector.stop_event.set()
+
+    signal.signal(signal.SIGTERM, handle_signal)
+    signal.signal(signal.SIGINT, handle_signal)
+    log.info("mailguard-ai %s startet: %d Postfach/Postfächer, KI-Provider: %s, Dry-Run global: %s",
+             __version__, len(cfg.mailboxes), cfg.llm.provider, "ja" if cfg.general.dry_run else "nein")
+    try:
+        collector.run_forever()
+    finally:
+        collector.stop()
+        services.llm.close()
+        services.db.close()
+    return 0
+
+
+def cmd_check_config(args) -> int:
+    print(C(BOLD, f"mailguard-ai {__version__} – Konfigurationsprüfung ({args.config})"))
+    cfg = _load(args)
+    ok("Konfiguration syntaktisch und inhaltlich gültig")
+    problems = 0
+
+    example = Path(MAILGUARD_HOME) / "config" / "config.example.ini"
+    if example.exists():
+        missing = missing_example_keys(args.config, str(example))
+        if missing:
+            warn("Optionen aus config.example.ini, die in deiner Config fehlen (Default wird genutzt):")
+            for m in missing:
+                print(f"      {m}")
+
+    try:
+        from mailguard.db import open_database
+        db = open_database(cfg.general.database)
+        ok(f"Datenbank {cfg.general.database} (Schema v{db.schema_version()})")
+        db.close()
+    except Exception as exc:
+        fail(f"Datenbank {cfg.general.database}: {exc}")
+        problems += 1
+
+    from mailguard.dnsutil import DNSClient
+    dns = DNSClient(cfg.general.dns_servers, cfg.general.dns_timeout)
+    if dns.txt("_dmarc.google.com"):
+        ok(f"DNS funktioniert ({', '.join(cfg.general.dns_servers) or 'System-Resolver'})")
+    else:
+        fail("DNS-Abfrage fehlgeschlagen – SPF/DKIM/DMARC/DNSBL funktionieren nicht")
+        problems += 1
+    if cfg.checks.enabled.get("dnsbl") and any("spamhaus" in z for z in cfg.checks.dnsbl_lists):
+        answer = dns.a("2.0.0.127.zen.spamhaus.org")
+        if answer and any(a.startswith("127.255.255.") for a in answer):
+            warn("Spamhaus verweigert Abfragen über diesen Resolver (öffentlicher DNS?) – "
+                 "eigenen Resolver oder DQS-Key verwenden")
+        elif answer:
+            ok("Spamhaus-Testabfrage erfolgreich")
+    if not cfg.checks.trusted_authserv_id:
+        warn("trusted_authserv_id nicht gesetzt – Authentication-Results des Providers werden ignoriert")
+
+    if not args.no_connect:
+        from mailguard.collector import connect
+        for mb in cfg.mailboxes:
+            if not mb.enabled:
+                warn(f"Postfach {mb.name}: deaktiviert")
+                continue
+            try:
+                client = connect(mb, timeout=30)
+                caps = set(client.capabilities())
+                names = {f[2] for f in client.list_folders()}
+                missing = [f for f in mb.watch_folders if f not in names]
+                client.logout()
+                extras = [x for x, c in (("IDLE", b"IDLE"), ("MOVE", b"MOVE")) if c in caps]
+                ok(f"Postfach {mb.name}: Login OK ({', '.join(extras) or 'ohne IDLE/MOVE'}), "
+                   f"Dry-Run: {'ja' if mb.dry_run else 'nein'}")
+                for f in missing:
+                    fail(f"Postfach {mb.name}: Ordner '{f}' existiert nicht. Vorhanden: "
+                         f"{', '.join(sorted(names))[:300]}")
+                    problems += 1
+            except Exception as exc:
+                fail(f"Postfach {mb.name}: {exc}")
+                problems += 1
+
+        if cfg.llm.provider == "none":
+            warn("KI-Analyse deaktiviert (provider = none) – Grauzone wird als Verdacht einsortiert")
+        else:
+            from mailguard.llm import LLMGate, create_provider
+            from mailguard.message import parse_message
+            gate = LLMGate(cfg.llm, create_provider(cfg.llm))
+            test = parse_message(
+                b"From: Test <test@example.com>\r\nSubject: Termin morgen\r\n\r\n"
+                b"Hallo, passt dir morgen 10 Uhr fuer das Meeting? Gruss\r\n"
+            )
+            result, note = gate.classify(test, [])
+            gate.close()
+            if result:
+                ok(f"KI ({cfg.llm.provider}, {cfg.llm.model}): Antwort OK "
+                   f"({result.classification}, {result.input_tokens}+{result.output_tokens} Tokens)")
+            else:
+                fail(f"KI ({cfg.llm.provider}): {note}")
+                problems += 1
+
+        if cfg.notify.enabled and args.notify:
+            from mailguard.notify import Notifier
+            try:
+                Notifier(cfg.notify).test()
+                ok(f"Testbenachrichtigung über {cfg.notify.type} gesendet")
+            except Exception as exc:
+                fail(f"Benachrichtigung ({cfg.notify.type}): {exc}")
+                problems += 1
+
+    print()
+    if problems:
+        print(C(RED, f"{problems} Problem(e) gefunden."))
+        return 1
+    print(C(GREEN, "Alles in Ordnung.") + (" Dienst neu starten: systemctl restart mailguard"))
+    return 0
+
+
+def cmd_test(args) -> int:
+    cfg = _load(args, check_secrets=not args.no_llm)
+    setup_logging("DEBUG" if args.verbose else "WARNING")
+    from mailguard.checks import CheckContext
+    from mailguard.db import open_database
+    from mailguard.dnsutil import DNSClient
+    from mailguard.engine import evaluate
+    from mailguard.llm import LLMGate, create_provider
+    from mailguard.message import parse_message
+
+    raw = getattr(args, "raw_bytes", None) or Path(args.file).read_bytes()
+    msg = parse_message(raw)
+    db = None
+    try:
+        db = open_database(cfg.general.database)
+    except Exception:
+        pass
+    dns = DNSClient(cfg.general.dns_servers, cfg.general.dns_timeout)
+    ctx = CheckContext(config=cfg, dns=dns, db=db)
+    gate = LLMGate(cfg.llm, None if args.no_llm else create_provider(cfg.llm), None)
+    verdict = evaluate(msg, ctx, gate, force_llm=args.force_llm, use_llm=not args.no_llm)
+    gate.close()
+
+    if args.json:
+        print(json.dumps({
+            "category": verdict.category, "score": verdict.score, "stage1_score": verdict.stage1_score,
+            "llm": verdict.llm.__dict__ if verdict.llm else None, "llm_note": verdict.llm_note,
+            "decisive": verdict.decisive, "reasons": verdict.reasons(),
+        }, ensure_ascii=False, indent=2))
+        return 0
+
+    label = VERDICT_LABELS[verdict.category]
+    color = {"ham": GREEN, "suspect": YELLOW}.get(verdict.category, RED)
+    print(C(BOLD, f"Datei:    {args.file}"))
+    print(f"Von:      {msg.from_name} <{msg.from_addr}>")
+    print(f"Betreff:  {msg.subject}")
+    print(f"Ergebnis: {C(color, label)}  (Score {verdict.score:g}, Stufe 1: {verdict.stage1_score:g}, "
+          f"Schwellen: Ham < {cfg.scoring.ham_below:g}, Spam ≥ {cfg.scoring.spam_from:g})")
+    if verdict.decisive:
+        print(f"Entscheidend: {verdict.decisive}")
+    print()
+    for c in verdict.checks:
+        if not c.reasons:
+            continue
+        print(C(BOLD, f"[{c.name}] {c.score:+g}"))
+        for r in c.reasons:
+            print(f"   {r}")
+    if verdict.llm:
+        r = verdict.llm
+        print(C(BOLD, f"[llm] {r.classification} (confidence {r.confidence:.2f})"))
+        print(f"   {r.summary}")
+        if r.indicators:
+            print(f"   Indikatoren: {', '.join(r.indicators)}")
+        print(f"   Sprachqualität: {r.language_quality}, Tokens: {r.input_tokens}+{r.output_tokens}")
+    elif verdict.llm_note:
+        print(C(BOLD, "[llm]") + f" {verdict.llm_note}")
+    return 0
+
+
+def cmd_stats(args) -> int:
+    cfg = _load(args, check_secrets=False)
+    from mailguard.db import open_database
+    db = open_database(cfg.general.database)
+    st = db.stats(args.days)
+    total = sum(st["verdicts"].values())
+    print(C(BOLD, f"Statistik der letzten {args.days} Tage"))
+    print(f"  Bewertete Mails: {total}")
+    for key in ("ham", "suspect", "spam", "phishing"):
+        print(f"    {VERDICT_LABELS[key]:<10} {st['verdicts'].get(key, 0)}")
+    if st["mailboxes"]:
+        print("  Pro Postfach:")
+        for name, n in sorted(st["mailboxes"].items()):
+            print(f"    {name:<16} {n}")
+    print(f"  KI-Anfragen: {st['llm_requests']} (davon Fehler: {st['llm_errors']})")
+    print(f"  Tokens: {st['input_tokens']} Eingabe, {st['output_tokens']} Ausgabe")
+    if cfg.llm.cost_per_1k_input or cfg.llm.cost_per_1k_output:
+        cost = st["input_tokens"] / 1000 * cfg.llm.cost_per_1k_input + \
+            st["output_tokens"] / 1000 * cfg.llm.cost_per_1k_output
+        print(f"  Geschätzte Kosten: {cost:.2f} (Preise aus [llm] cost_per_1k_*)")
+    else:
+        print("  Kosten-Schätzung: cost_per_1k_input/cost_per_1k_output in [llm] setzen")
+    return 0
+
+
+def cmd_recent(args) -> int:
+    cfg = _load(args, check_secrets=False)
+    from mailguard.db import open_database
+    db = open_database(cfg.general.database)
+    for row in reversed(db.recent(args.limit, args.mailbox)):
+        print(f"{row['created_at']}  {row['mailbox']:<10} {VERDICT_LABELS.get(row['verdict'], row['verdict']):<9}"
+              f" {row['score']:>6g}  {(row['from_addr'] or '?')[:35]:<35} {(row['subject'] or '')[:50]}"
+              f"  [{row['action']}]")
+        if args.verbose:
+            for r in json.loads(row["reasons"]):
+                print(f"      {r}")
+    return 0
+
+
+def cmd_list(args) -> int:
+    cfg = _load(args, check_secrets=False)
+    from mailguard.db import open_database
+    db = open_database(cfg.general.database)
+    kind = args.kind
+    config_entries = cfg.checks.allow_senders if kind == "allow" else cfg.checks.block_senders
+    label = "Allowlist" if kind == "allow" else "Blocklist"
+    print(C(BOLD, label))
+    for v in config_entries:
+        print(f"  {v:<40} Config")
+    for e in db.list_entries(kind):
+        print(f"  {e.value:<40} {e.source:<8} {e.created_at}  {e.note or ''}")
+    if not config_entries and not db.list_entries(kind):
+        print("  (leer)")
+    return 0
+
+
+def cmd_listedit(args) -> int:
+    cfg = _load(args, check_secrets=False)
+    from mailguard.db import open_database
+    db = open_database(cfg.general.database)
+    value = args.value.strip().lower().lstrip("@")
+    if args.action == "add":
+        db.list_add(args.kind, value, "cli", note=args.note)
+        print(f"{value} zur {'Allowlist' if args.kind == 'allow' else 'Blocklist'} hinzugefügt")
+    else:
+        if db.list_remove(args.kind, value):
+            print(f"{value} entfernt")
+        else:
+            print(f"{value} nicht gefunden (Einträge aus der Config bitte dort entfernen)")
+            return 1
+    return 0
+
+
+def cmd_rescan(args) -> int:
+    cfg = _load(args)
+    setup_logging(cfg.general.log_level, "text")
+    try:
+        mb = cfg.mailbox(args.mailbox)
+    except KeyError:
+        print(f"Postfach '{args.mailbox}' nicht in der Config", file=sys.stderr)
+        return 2
+    if args.dry_run:
+        mb.dry_run = True
+    from mailguard.collector import MailboxWorker
+    import threading
+    services = _services(cfg)
+    worker = MailboxWorker(mb, services, threading.Event())
+    worker._connect()
+    total = 0
+    try:
+        for folder in mb.watch_folders:
+            total += worker.process_folder(folder, since_days=args.days, force=args.force)
+    finally:
+        worker._disconnect()
+        services.llm.close()
+    print(f"{total} Nachrichten bewertet{' (Dry-Run)' if mb.dry_run else ''}. Details: mailguard recent")
+    return 0
+
+
+def cmd_migrate(args) -> int:
+    cfg = _load(args, check_secrets=False)
+    from mailguard.db import Database
+    db = Database(cfg.general.database)
+    n = db.migrate()
+    print(f"Datenbank-Schema v{db.schema_version()} ({n} Migration(en) angewendet)")
+    return 0
+
+
+def cmd_backup(args) -> int:
+    cfg = _load(args, check_secrets=False)
+    from mailguard.db import backup_database
+    if not Path(cfg.general.database).exists():
+        print("Noch keine Datenbank vorhanden – nichts zu sichern")
+        return 0
+    backup_database(cfg.general.database, args.dest)
+    print(f"Datenbank gesichert nach {args.dest}")
+    return 0
+
+
+def cmd_update(args) -> int:
+    script = Path(MAILGUARD_HOME) / "update.sh"
+    if os.geteuid() != 0:
+        print("mailguard update muss als root ausgeführt werden", file=sys.stderr)
+        return 1
+    cmd = ["bash", str(script)] + ([args.ref] if args.ref else [])
+    return subprocess.call(cmd)
+
+
+def cmd_version(_args) -> int:
+    print(f"mailguard-ai {__version__}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="mailguard", description="KI-gestützter IMAP-Spamfilter")
+    p.add_argument("--config", default=os.environ.get("MAILGUARD_CONFIG", DEFAULT_CONFIG_PATH),
+                   help=f"Pfad zur Config (Default: {DEFAULT_CONFIG_PATH})")
+    p.add_argument("--env-file", default=os.environ.get("MAILGUARD_ENV_FILE", DEFAULT_ENV_PATH),
+                   help="Datei mit Secrets (KEY=VALUE)")
+    p.add_argument("--version", action="version", version=f"mailguard-ai {__version__}")
+    sub = p.add_subparsers(dest="command", metavar="<befehl>")
+
+    sub.add_parser("run", help="Dienst starten (wird von systemd genutzt)").set_defaults(func=cmd_run)
+
+    s = sub.add_parser("check-config", help="Config prüfen, IMAP-Login und KI testen")
+    s.add_argument("--no-connect", action="store_true", help="keine IMAP-/KI-Verbindung testen")
+    s.add_argument("--notify", action="store_true", help="zusätzlich Testbenachrichtigung senden")
+    s.set_defaults(func=cmd_check_config)
+
+    s = sub.add_parser("test", help="eine .eml-Datei offline bewerten")
+    s.add_argument("file")
+    s.add_argument("--no-llm", action="store_true", help="ohne KI-Analyse")
+    s.add_argument("--force-llm", action="store_true", help="KI auch außerhalb der Grauzone fragen")
+    s.add_argument("--json", action="store_true", help="Ausgabe als JSON")
+    s.add_argument("-v", "--verbose", action="store_true")
+    s.set_defaults(func=cmd_test)
+
+    s = sub.add_parser("stats", help="Statistik anzeigen")
+    s.add_argument("--days", type=int, default=7)
+    s.set_defaults(func=cmd_stats)
+
+    s = sub.add_parser("recent", help="zuletzt bewertete Mails anzeigen")
+    s.add_argument("--limit", type=int, default=20)
+    s.add_argument("--mailbox")
+    s.add_argument("-v", "--verbose", action="store_true", help="mit Begründungen")
+    s.set_defaults(func=cmd_recent)
+
+    s = sub.add_parser("list", help="Allow- oder Blocklist anzeigen")
+    s.add_argument("kind", choices=["allow", "block"])
+    s.set_defaults(func=cmd_list)
+
+    for kind in ("allow", "block"):
+        s = sub.add_parser(kind, help=f"{'Allow' if kind == 'allow' else 'Block'}list bearbeiten")
+        s.add_argument("action", choices=["add", "remove"])
+        s.add_argument("value", help="E-Mail-Adresse oder Domain")
+        s.add_argument("--note")
+        s.set_defaults(func=cmd_listedit, kind=kind)
+
+    s = sub.add_parser("rescan", help="Postfach erneut bewerten")
+    s.add_argument("mailbox")
+    s.add_argument("--days", type=int, required=True)
+    s.add_argument("--force", action="store_true", help="auch bereits bewertete Mails")
+    s.add_argument("--dry-run", action="store_true", help="nur bewerten, nichts verschieben")
+    s.set_defaults(func=cmd_rescan)
+
+    sub.add_parser("migrate", help="Datenbank-Migrationen ausführen").set_defaults(func=cmd_migrate)
+
+    s = sub.add_parser("backup", help="Datenbank sichern")
+    s.add_argument("dest")
+    s.set_defaults(func=cmd_backup)
+
+    s = sub.add_parser("update", help="auf neue Version aktualisieren (root)")
+    s.add_argument("ref", nargs="?", help="Branch oder Tag, z. B. v0.2.0")
+    s.set_defaults(func=cmd_update)
+
+    sub.add_parser("version", help="Version anzeigen").set_defaults(func=cmd_version)
+    return p
+
+
+SERVICE_USER = "mailguard"
+
+
+def _drop_privileges(args) -> None:
+    """When called as root, run as the service user so DB/log files keep the right owner."""
+    if os.geteuid() != 0 or args.command in ("update", "version"):
+        return
+    import pwd
+    try:
+        pw = pwd.getpwnam(SERVICE_USER)
+    except KeyError:
+        return  # not installed as a service (e.g. development checkout)
+    load_env_file(args.env_file)
+    if args.command == "test":
+        args.raw_bytes = Path(args.file).read_bytes()
+    os.setgroups([])
+    os.setgid(pw.pw_gid)
+    os.setuid(pw.pw_uid)
+    os.environ["HOME"] = pw.pw_dir
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "func", None):
+        parser.print_help()
+        return 1
+    try:
+        _drop_privileges(args)
+    except OSError as exc:
+        print(f"Fehler: {exc}", file=sys.stderr)
+        return 1
+    try:
+        return int(args.func(args) or 0)
+    except KeyboardInterrupt:
+        return 130
+    except BrokenPipeError:
+        return 0
