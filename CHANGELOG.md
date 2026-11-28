@@ -8,5 +8,6 @@
 - Aktionen: verschieben, IMAP-Keywords, optional Betreff-Präfix, Dry-Run als Default
 - Lernen aus Korrekturen (zurückverschobene Mails, Lernordner)
 - Benachrichtigungen per Webhook/Home Assistant, ntfy, Gotify, E-Mail
+- Konfigurationsmenü `mailguard-config` (whiptail): Postfächer mit Verbindungstest und Ordnerauswahl, KI mit Testanfrage, Prüfungen, Scoring, Benachrichtigungen; Secrets automatisch in mailguard.env, Kommentare der config.ini bleiben erhalten
 - CLI: check-config, test, recent, stats, list/allow/block, rescan, update, backup
 - Deployment: create-lxc.sh (Einzeiler auf dem Proxmox-Host), install.sh, update.sh mit Datenbank-Backup und Rollback

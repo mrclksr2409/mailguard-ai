@@ -21,6 +21,7 @@ test = ["pytest>=7", "cryptography"]
 
 [project.scripts]
 mailguard = "mailguard.cli:main"
+mailguard-config = "mailguard.configui:main"
 
 [tool.setuptools.packages.find]
 where = ["app"]

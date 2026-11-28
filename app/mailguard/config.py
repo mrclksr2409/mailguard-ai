@@ -164,10 +164,8 @@ def load_env_file(path: str = DEFAULT_ENV_PATH) -> None:
         key = key.strip()
         if key.startswith("export "):
             key = key[len("export "):].strip()
-        value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-            value = value[1:-1]
-        os.environ.setdefault(key, value)
+        from mailguard.inifile import EnvEditor
+        os.environ.setdefault(key, EnvEditor.unquote(value))
 
 
 class _Reader:

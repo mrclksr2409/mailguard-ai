@@ -345,11 +345,9 @@ ${GN}${BD}  Installation abgeschlossen!${CL}
 
 ${BD}  Nächste Schritte:${CL}
     pct enter $CTID
-    nano /etc/mailguard/config.ini       # Postfächer, KI-Provider, Prüfungen
-    nano /etc/mailguard/mailguard.env    # Passwörter und API-Keys
-    mailguard check-config
-    systemctl restart mailguard
-    journalctl -u mailguard -f
+    mailguard-config                     # Menü: Postfächer, KI, Prüfungen …
+    mailguard check-config               # alles testen
+    journalctl -u mailguard -f           # Live-Log
 
   Neue Postfächer laufen standardmäßig im Dry-Run (nur bewerten, nichts verschieben).
   Update später im Container:  mailguard update

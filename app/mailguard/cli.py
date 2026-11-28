@@ -390,6 +390,11 @@ def cmd_update(args) -> int:
     return subprocess.call(cmd)
 
 
+def cmd_config(args) -> int:
+    from mailguard.configui import run_ui
+    return run_ui(args.config, args.env_file)
+
+
 def cmd_version(_args) -> int:
     print(f"mailguard-ai {__version__}")
     return 0
@@ -405,6 +410,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command", metavar="<befehl>")
 
     sub.add_parser("run", help="Dienst starten (wird von systemd genutzt)").set_defaults(func=cmd_run)
+
+    sub.add_parser("config", help="Konfigurationsmenü öffnen (wie mailguard-config)").set_defaults(func=cmd_config)
 
     s = sub.add_parser("check-config", help="Config prüfen, IMAP-Login und KI testen")
     s.add_argument("--no-connect", action="store_true", help="keine IMAP-/KI-Verbindung testen")
@@ -466,7 +473,7 @@ SERVICE_USER = "mailguard"
 
 def _drop_privileges(args) -> None:
     """When called as root, run as the service user so DB/log files keep the right owner."""
-    if os.geteuid() != 0 or args.command in ("update", "version"):
+    if os.geteuid() != 0 or args.command in ("update", "version", "config"):
         return
     import pwd
     try:

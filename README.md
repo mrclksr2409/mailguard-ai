@@ -167,7 +167,29 @@ systemd-Unit und den Befehl `mailguard` an. Vorhandene Konfiguration und Datenba
 
 ## Konfiguration
 
-Nach der Installation im Container (`pct enter <ctid>`):
+### Per Menü (empfohlen)
+
+Im Container (`pct enter <ctid>`):
+
+```bash
+mailguard-config
+```
+
+Ein Menü im Stil der Installation führt durch alle Einstellungen:
+
+- **Postfächer** anlegen, bearbeiten und löschen. Beim Anlegen wird der Login getestet, und die
+  zu überwachenden Ordner sowie die Zielordner (Spam, Phishing, Verdacht) können direkt aus der
+  Ordnerliste des Servers gewählt werden.
+- **KI-Anbieter** wählen, Modell, Base-URL und API-Key eintragen und mit einer Testanfrage prüfen
+- **Prüfungen** an-/abschalten, eigene Domains und Namen, authserv-id, Blocklisten
+- **Schwellenwerte**, **Benachrichtigungen** (mit Testnachricht) und **Allgemeines**
+
+Beim Speichern wird die Konfiguration geprüft; anschließend bietet das Menü an, den Dienst neu zu
+starten. Passwörter, API-Keys und Tokens landen automatisch in `/etc/mailguard/mailguard.env`, in
+der `config.ini` steht nur der Verweis `${NAME}`. Kommentare und eigene Formatierungen in der
+`config.ini` bleiben erhalten – Menü und Handbearbeitung lassen sich beliebig mischen.
+
+### Von Hand
 
 ```bash
 nano /etc/mailguard/config.ini       # Postfächer, KI-Provider, Prüfungen
@@ -177,6 +199,7 @@ systemctl restart mailguard
 ```
 
 Alle Optionen sind in [`config/config.example.ini`](config/config.example.ini) kommentiert.
+Jedes Postfach ist ein eigener Abschnitt `[mailbox:<name>]`; davon kann es beliebig viele geben.
 
 ### Secrets
 
@@ -266,6 +289,7 @@ journalctl -u mailguard -f            # Live-Log mit jeder Entscheidung
 
 | Befehl | Zweck |
 |---|---|
+| `mailguard-config` | Konfigurationsmenü (auch: `mailguard config`) |
 | `mailguard check-config` | Config prüfen, IMAP-Login, DNS und KI-Verbindung testen (`--notify`: Testbenachrichtigung) |
 | `mailguard test <datei.eml>` | eine Mail offline bewerten und Begründung ausgeben (`--no-llm`, `--force-llm`, `--json`) |
 | `mailguard recent [-v]` | zuletzt bewertete Mails (mit `-v` inkl. Begründungen) |
