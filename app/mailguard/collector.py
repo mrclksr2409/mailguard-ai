@@ -93,6 +93,28 @@ class MailboxWorker(threading.Thread):
                       "ja" if b"IDLE" in self.caps else "nein",
                       "ja" if b"MOVE" in self.caps else "nein",
                       "ja" if self.mb.dry_run else "nein")
+        self.prepare_folders()
+
+    def prepare_folders(self) -> None:
+        """Create all configured target folders right away - also in dry-run,
+        so the learning folder can be used and the structure is visible."""
+        assert self.client is not None
+        targets = [("Spam", self.mb.spam_folder), ("Phishing", self.mb.phishing_folder),
+                   ("Lernordner", self.mb.learn_spam_folder)]
+        if self.mb.move_suspect:
+            targets.append(("Verdacht", self.mb.suspect_folder))
+        for label, name in targets:
+            if not name:
+                continue
+            try:
+                real = self.folders.ensure(self.client, name)
+                if real != name:
+                    self.log.info("%s-Ordner '%s' ist auf dem Server '%s'", label, name, real)
+            except Exception as exc:
+                self.log.warning("%s-Ordner '%s' fehlt und konnte nicht angelegt werden: %s", label, name, exc)
+        for name in self.mb.watch_folders:
+            if self.folders.resolve(self.client, name) is None:
+                self.log.warning("Überwachter Ordner '%s' existiert nicht auf dem Server", name)
 
     def _disconnect(self) -> None:
         if self.client is None:
@@ -260,9 +282,8 @@ class MailboxWorker(threading.Thread):
         assert self.client is not None
         folder = self.mb.learn_spam_folder
         try:
-            if not self.mb.dry_run:
-                self.folders.ensure(self.client, folder)
-            uidvalidity, uidnext = self._select(folder)
+            real = self.folders.ensure(self.client, folder)
+            uidvalidity, uidnext = self._select(real)
         except Exception as exc:
             self.log.debug("Lernordner %s nicht verfügbar: %s", folder, exc)
             return
@@ -283,8 +304,8 @@ class MailboxWorker(threading.Thread):
                     self.log.info("Gelernt: %s wird geblockt (Lernordner)", msg.from_addr)
                 if not self.mb.dry_run and self.mb.spam_folder:
                     try:
-                        self.folders.ensure(self.client, self.mb.spam_folder)
-                        actions._move(self.client, uid, self.mb.spam_folder, self.caps)
+                        spam = self.folders.ensure(self.client, self.mb.spam_folder)
+                        actions._move(self.client, uid, spam, self.caps)
                     except Exception as exc:
                         self.log.warning("Verschieben aus Lernordner fehlgeschlagen: %s", exc)
             self.s.db.set_state(self.mb.name, folder, uidvalidity, uid, table="learn_state")

@@ -37,7 +37,19 @@ class FakeIMAP:
     def list_folders(self):
         return [((), b"/", name) for name in self.folders]
 
+    prefix = ""  # personal namespace, e.g. "INBOX."
+
+    def namespace(self):
+        if not self.prefix:
+            raise Exception("NAMESPACE not supported")
+
+        class NS:
+            personal = [(self.prefix, ".")]
+        return NS()
+
     def create_folder(self, name):
+        if self.prefix and not name.startswith(self.prefix):
+            raise Exception("[CANNOT] Mailbox must be below namespace")
         self.log.append(("create", name))
         self.deliver(name, b"")  # ensure structure
         self.folders[name].clear()
@@ -182,3 +194,37 @@ def test_broken_mail_does_not_block(worker, db, monkeypatch):
     w.process_folder("INBOX")
     assert db.get_state("test", "INBOX") == (1, 2)
     assert db.recent(1)[0]["verdict"] == "ham"
+
+
+def test_folders_created_on_connect_also_in_dry_run(worker):
+    """Regression: a second mailbox in dry-run never got its target folders."""
+    first, second = worker(dry_run=False), worker(dry_run=True)
+    for w in (first, second):
+        w.prepare_folders()
+        names = set(w.client.folders)
+        assert {"Spam", "Phishing", "Verdacht", "Spam-Lernen"} <= names, names
+
+
+def test_learning_works_in_dry_run(worker, db):
+    w = worker(dry_run=True)
+    w.prepare_folders()
+    w.client.deliver("Spam-Lernen", load_sample("grayzone.eml"))
+    w.process_learn_folder()
+    assert db.list_lookup("angebote@shop-deals.example", "shop-deals.example")[0] == "block"
+    assert len(w.client.folders["Spam-Lernen"]) == 1  # dry-run: nothing moved
+
+
+def test_namespace_prefix(worker):
+    w = worker()
+    imap = w.client
+    imap.prefix = "INBOX."
+    imap.folders = {"INBOX": {}, "INBOX.Spam": {}}
+    imap.uidvalidity = {"INBOX": 1, "INBOX.Spam": 1}
+    imap.next_uid = {"INBOX": 1, "INBOX.Spam": 1}
+    w.prepare_folders()
+    assert {"INBOX.Phishing", "INBOX.Verdacht", "INBOX.Spam-Lernen"} <= set(imap.folders)
+    assert "Spam" not in imap.folders
+    w.process_folder("INBOX")
+    imap.deliver("INBOX", load_sample("dmarc_reject_spoof.eml"))
+    w.process_folder("INBOX")
+    assert len(imap.folders["INBOX.Spam"]) == 1

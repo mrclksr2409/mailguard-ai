@@ -35,27 +35,69 @@ def planned_action(mb: MailboxConfig, verdict: Verdict) -> str:
 
 
 class FolderCache:
+    """Knows the folders of one connection and creates missing ones.
+
+    Handles servers that keep personal folders below a namespace prefix
+    (e.g. "INBOX." on Courier/Dovecot setups): "Spam" then resolves to
+    "INBOX.Spam".
+    """
+
     def __init__(self) -> None:
         self.names: set[str] | None = None
+        self.prefix = ""
 
-    def ensure(self, client, name: str) -> None:
-        if self.names is None:
-            self.names = {f[2] for f in client.list_folders()}
-        if name in self.names:
-            return
-        log.info("Lege IMAP-Ordner '%s' an", name)
+    def _load(self, client) -> None:
+        self.names = {f[2] for f in client.list_folders()}
         try:
-            client.create_folder(name)
-        except Exception as exc:
-            # may already exist (race, different case) - re-check
-            self.names = {f[2] for f in client.list_folders()}
-            if name not in self.names:
-                raise RuntimeError(f"Ordner '{name}' konnte nicht angelegt werden: {exc}") from exc
-        try:
-            client.subscribe_folder(name)
+            ns = client.namespace()
+            if ns.personal:
+                prefix = ns.personal[0][0] or ""
+                self.prefix = prefix.decode() if isinstance(prefix, bytes) else prefix
         except Exception:
-            pass
-        self.names.add(name)
+            self.prefix = ""
+
+    def resolve(self, client, name: str) -> str | None:
+        """Return the real folder name on the server, or None if missing."""
+        if self.names is None:
+            self._load(client)
+        assert self.names is not None
+        if name in self.names:
+            return name
+        if name.upper() == "INBOX":
+            return next((n for n in self.names if n.upper() == "INBOX"), None)
+        if self.prefix and f"{self.prefix}{name}" in self.names:
+            return f"{self.prefix}{name}"
+        lower = {n.lower(): n for n in self.names}
+        return lower.get(name.lower())
+
+    def ensure(self, client, name: str) -> str:
+        """Make sure the folder exists; returns the real name on the server."""
+        found = self.resolve(client, name)
+        if found:
+            return found
+        candidates = [name]
+        if self.prefix and not name.startswith(self.prefix):
+            candidates.append(f"{self.prefix}{name}")
+        errors = []
+        for cand in candidates:
+            try:
+                client.create_folder(cand)
+            except Exception as exc:
+                errors.append(f"{cand}: {exc}")
+                continue
+            log.info("IMAP-Ordner '%s' angelegt", cand)
+            try:
+                client.subscribe_folder(cand)
+            except Exception:
+                pass
+            self._load(client)
+            return self.resolve(client, cand) or cand
+        # may have been created concurrently - re-check before giving up
+        self._load(client)
+        found = self.resolve(client, name)
+        if found:
+            return found
+        raise RuntimeError(f"Ordner '{name}' konnte nicht angelegt werden ({'; '.join(errors)})")
 
 
 def _flags_for(verdict: Verdict) -> list[str]:
@@ -111,7 +153,7 @@ def apply(client, caps: set[bytes], folders: FolderCache, mb: MailboxConfig, uid
             log.warning("[%s] Keywords konnten nicht gesetzt werden: %s", mb.name, exc)
 
     if target:
-        folders.ensure(client, target)
+        target = folders.ensure(client, target)
         if mb.subject_prefix and verdict.category != HAM:
             _prefixed_copy(client, uid, target, mb.subject_prefix, flags, caps)
             done.append(f"move:{target}(prefix)")

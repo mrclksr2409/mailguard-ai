@@ -1,5 +1,10 @@
 # Changelog
 
+## Unveröffentlicht
+
+- Fix: Zielordner (Spam, Phishing, Verdacht, Lernordner) werden jetzt direkt beim Verbinden angelegt – auch im Dry-Run. Vorher entstanden sie erst bei der ersten verschobenen Mail, im Dry-Run nie.
+- IMAP-Server mit Namespace-Präfix (z. B. `INBOX.Spam`) werden automatisch erkannt
+
 ## v0.1.0 – erste Testversion
 
 - IMAP-Collector für beliebig viele Postfächer (IDLE mit Polling-Fallback, UIDVALIDITY/UID-Tracking, Reconnect)
