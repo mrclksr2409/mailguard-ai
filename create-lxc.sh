@@ -9,10 +9,14 @@
 #   MG_CTID MG_HOSTNAME MG_STORAGE MG_TEMPLATE_STORAGE MG_TEMPLATE MG_DISK MG_RAM MG_SWAP
 #   MG_CORES MG_BRIDGE MG_IP (dhcp | CIDR) MG_GW MG_VLAN MG_DNS MG_PASSWORD MG_SSH_KEY
 #   MG_CLEANUP_ON_FAIL=1 remove a half-created container without asking
+#   MG_LOCAL_LLM=1       also install Ollama + a local model (default on this branch)
+#   MG_LLM_MODEL         local model (default qwen3.5:4b)
 set -Eeuo pipefail
 
 MG_REPO="${MG_REPO:-https://github.com/mrclksr2409/mailguard-ai}"
-MG_REF="${MG_REF:-main}"
+MG_REF="${MG_REF:-local-llm}"
+LOCAL_LLM="${MG_LOCAL_LLM:-1}"
+LLM_MODEL="${MG_LLM_MODEL:-qwen3.5:4b}"
 NONINTERACTIVE="${MG_NONINTERACTIVE:-0}"
 APP="mailguard-ai"
 LOG="/tmp/mailguard-install-$$.log"
@@ -109,6 +113,9 @@ validate() {
   [[ "$HN" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ ]] || die "Hostname '$HN' ungültig"
   int_min "$DISK" 4 || die "Disk muss mindestens 4 GB sein"
   int_min "$RAM" 512 || die "RAM muss mindestens 512 MB sein"
+  if [[ "$LOCAL_LLM" == "1" ]] && (( RAM < 6144 )); then
+    msg_warn "Nur $RAM MB RAM für ein lokales Modell – empfohlen sind 8192 MB"
+  fi
   is_int "$SWAP" || die "Swap ungültig"
   int_min "$CORES" 1 || die "Cores ungültig"
   ip link show "$BRIDGE" >/dev/null 2>&1 || die "Bridge '$BRIDGE' existiert nicht"
@@ -138,15 +145,21 @@ pick_storage() {  # $1 = content type, $2 = preferred
   if grep -qx "$2" <<<"$list"; then echo "$2"; else head -n1 <<<"$list"; fi
 }
 
+apply_resource_defaults() {
+  # a local model needs considerably more RAM, CPU and disk
+  if [[ "$LOCAL_LLM" == "1" ]]; then
+    DISK="${MG_DISK:-20}"; RAM="${MG_RAM:-8192}"; SWAP="${MG_SWAP:-1024}"; CORES="${MG_CORES:-4}"
+  else
+    DISK="${MG_DISK:-8}"; RAM="${MG_RAM:-1024}"; SWAP="${MG_SWAP:-512}"; CORES="${MG_CORES:-2}"
+  fi
+}
+
 set_defaults() {
   CTID="${MG_CTID:-$(pvesh get /cluster/nextid)}"
   HN="${MG_HOSTNAME:-mailguard}"
   STORAGE="${MG_STORAGE:-$(pick_storage rootdir local-lvm)}"
   TSTORAGE="${MG_TEMPLATE_STORAGE:-$(pick_storage vztmpl local)}"
-  DISK="${MG_DISK:-8}"
-  RAM="${MG_RAM:-1024}"
-  SWAP="${MG_SWAP:-512}"
-  CORES="${MG_CORES:-2}"
+  apply_resource_defaults
   BRIDGE="${MG_BRIDGE:-vmbr0}"
   IP="${MG_IP:-dhcp}"
   GW="${MG_GW:-}"
@@ -185,7 +198,21 @@ ask_credentials() {
   SSH_KEY=$(wt_input "Optional: SSH-Public-Key (Inhalt oder Pfad zur .pub-Datei auf dem Host).\nLeer lassen = kein Key." "$SSH_KEY") || exit 130
 }
 
+ask_local_llm() {
+  if whiptail --title "$APP" --yesno \
+    "Lokales KI-Modell mitinstallieren?\n\nInstalliert Ollama und das Modell $LLM_MODEL im Container. Die KI-Analyse läuft dann komplett lokal auf der CPU – keine Grafikkarte, kein API-Key, keine Mailinhalte nach außen.\n\nBedarf: ca. 8 GB RAM, 4 Cores, 20 GB Disk. Download ca. 3–4 GB." 16 74; then
+    LOCAL_LLM=1
+  else
+    LOCAL_LLM=0
+  fi
+  apply_resource_defaults
+}
+
 advanced_settings() {
+  ask_local_llm
+  if [[ "$LOCAL_LLM" == "1" ]]; then
+    LLM_MODEL=$(wt_input "Ollama-Modell" "$LLM_MODEL") || exit 130
+  fi
   CTID=$(wt_input "Container-ID" "$CTID") || exit 130
   HN=$(wt_input "Hostname" "$HN") || exit 130
   STORAGE=$(wt_menu_storage rootdir "$STORAGE" "Storage für das Root-Dateisystem") || exit 130
@@ -216,6 +243,7 @@ Netzwerk:   $BRIDGE, IP: $IP${GW:+, GW: $GW}${VLAN:+, VLAN: $VLAN}
 DNS:        ${DNS:-wie Host}
 Typ:        unprivilegiert, nesting=1, Autostart
 Version:    $MG_REF
+KI:         $( [[ "$LOCAL_LLM" == "1" ]] && echo "lokales Modell $LLM_MODEL (Ollama, ohne GPU)" || echo "später konfigurieren")
 EOF
 }
 
@@ -226,7 +254,7 @@ interactive() {
     "2" "Erweiterte Installation (alle Parameter einzeln)" \
     "3" "Abbrechen" 3>&1 1>&2 2>&3) || exit 130
   case "$choice" in
-    1) ask_credentials ;;
+    1) ask_local_llm; ask_credentials ;;
     2) advanced_settings ;;
     *) echo "Abgebrochen."; exit 0 ;;
   esac
@@ -326,7 +354,11 @@ install_app() {
   msg_ok "Repository nach /opt/mailguard geklont"
 
   msg_info "mailguard installieren (dauert ein paar Minuten)"
-  run "${cexec[@]}" MG_FROM_CREATE=1 bash /opt/mailguard/install.sh
+  if [[ "$LOCAL_LLM" == "1" ]]; then
+    msg_ok "Lokales Modell $LLM_MODEL wird mitinstalliert (Download mehrere GB, bitte Geduld)"
+  fi
+  run "${cexec[@]}" MG_FROM_CREATE=1 MG_LOCAL_LLM="$LOCAL_LLM" MG_LLM_MODEL="$LLM_MODEL" \
+    bash /opt/mailguard/install.sh
   msg_ok "mailguard installiert"
 }
 
@@ -347,6 +379,7 @@ ${BD}  Nächste Schritte:${CL}
     pct enter $CTID
     mailguard-config                     # Menü: Postfächer, KI, Prüfungen …
     mailguard check-config               # alles testen
+    mailguard test-llm                   # lokale KI testen und Dauer messen
     journalctl -u mailguard -f           # Live-Log
 
   Neue Postfächer laufen standardmäßig im Dry-Run (nur bewerten, nichts verschieben).

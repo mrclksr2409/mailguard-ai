@@ -1,7 +1,7 @@
 [Unit]
 Description=mailguard-ai – KI-gestützter IMAP-Spamfilter
 Documentation=https://github.com/mrclksr2409/mailguard-ai
-After=network-online.target
+After=network-online.target ollama.service
 Wants=network-online.target
 
 [Service]

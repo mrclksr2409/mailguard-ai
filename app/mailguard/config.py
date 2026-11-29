@@ -18,7 +18,7 @@ DEFAULT_ENV_PATH = "/etc/mailguard/mailguard.env"
 
 _ENV_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
-LLM_PROVIDERS = ("ionos", "openai", "anthropic", "openai_compatible", "none")
+LLM_PROVIDERS = ("ionos", "openai", "anthropic", "openai_compatible", "ollama", "none")
 NOTIFY_TYPES = ("webhook", "email", "ntfy", "gotify")
 CHECK_NAMES = (
     "authres", "spf", "dkim", "dmarc", "arc", "headers", "lookalike",
@@ -71,6 +71,10 @@ class LLMConfig:
     temperature: float = 0.0
     max_output_tokens: int = 2000
     effort: str = "low"  # anthropic only: low | medium | high | "" (model default)
+    # ollama only
+    context_length: int = 8192
+    keep_alive: str = "24h"
+    think: bool = False
     cost_per_1k_input: float = 0.0
     cost_per_1k_output: float = 0.0
 
@@ -345,6 +349,9 @@ def load_config(path: str = DEFAULT_CONFIG_PATH, *, check_secrets: bool = True) 
         temperature=lr.float("temperature", 0.0),
         max_output_tokens=lr.int("max_output_tokens", 2000, minimum=50),
         effort=lr.str("effort", "low").lower(),
+        context_length=lr.int("context_length", 8192, minimum=1024),
+        keep_alive=lr.str("keep_alive", "24h"),
+        think=lr.bool("think", False),
         cost_per_1k_input=lr.float("cost_per_1k_input", 0.0),
         cost_per_1k_output=lr.float("cost_per_1k_output", 0.0),
     )

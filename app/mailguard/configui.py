@@ -46,7 +46,8 @@ PROVIDER_LABELS = {
     "ionos": "IONOS AI Model Hub",
     "openai": "OpenAI",
     "anthropic": "Anthropic (Claude)",
-    "openai_compatible": "OpenAI-kompatibel (Ollama, vLLM, LM Studio)",
+    "ollama": "Lokales Modell über Ollama (ohne Cloud)",
+    "openai_compatible": "OpenAI-kompatibel (vLLM, LM Studio, …)",
 }
 
 
@@ -486,9 +487,10 @@ class ConfigUI:
                 key_set = bool(self.resolve(self.get(sec, "api_key", "")))
                 items += [
                     ("model", f"Modell:    {self.get(sec, 'model', '') or 'FEHLT'}"),
-                    ("api_key", f"API-Key:   {'gesetzt' if key_set else ('nicht nötig' if provider == 'openai_compatible' else 'FEHLT')}"),
                 ]
-                if provider in ("ionos", "openai_compatible", "openai", "anthropic"):
+                if provider != "ollama":
+                    items.append(("api_key", f"API-Key:   {'gesetzt' if key_set else ('nicht nötig' if provider == 'openai_compatible' else 'FEHLT')}"))
+                if provider in ("ionos", "openai_compatible", "openai", "anthropic", "ollama"):
                     items.append(("base_url", f"Base-URL:  {self.get(sec, 'base_url', '') or '(Standard)'}"))
                 if provider == "anthropic":
                     items.append(("effort", f"Denktiefe: {self.get(sec, 'effort', d.effort) or 'Modell-Default'}"))
@@ -507,7 +509,11 @@ class ConfigUI:
                     self.set(sec, "provider", new)
                     self._llm_wizard(new)
             elif choice == "model":
-                self.edit_text(sec, "model", self._model_hint(provider), allow_empty=False)
+                picked = self._pick_ollama_model() if provider == "ollama" else None
+                if picked:
+                    self.set(sec, "model", picked)
+                else:
+                    self.edit_text(sec, "model", self._model_hint(provider), allow_empty=False)
             elif choice == "api_key":
                 key = self.ui.password(f"API-Key (wird in {self.env_path} gespeichert):")
                 if key:
@@ -539,41 +545,70 @@ class ConfigUI:
             "ionos": "Modellname aus dem IONOS AI Model Hub (siehe IONOS-Doku):",
             "openai": "OpenAI-Modell, z. B. gpt-4o-mini:",
             "anthropic": "Claude-Modell, z. B. claude-opus-5-5 (oder ein günstigeres wie claude-haiku-5-5):",
-            "openai_compatible": "Modellname, z. B. llama3.1:8b (Ollama):",
+            "openai_compatible": "Modellname, z. B. llama3.1:8b:",
+            "ollama": "Ollama-Modell, z. B. qwen3.5:4b (vorher: ollama pull qwen3.5:4b):",
         }.get(provider, "Modellname:")
 
     @staticmethod
     def _base_url_hint(provider: str) -> str:
         return {
             "ionos": "OpenAI-kompatible Base-URL laut IONOS-Doku:",
-            "openai_compatible": "Base-URL des Endpunkts, z. B. http://192.168.1.20:11434/v1 (Ollama):",
+            "openai_compatible": "Base-URL des Endpunkts, z. B. http://192.168.1.20:8000/v1:",
+            "ollama": "Ollama-Adresse (im selben Container: http://127.0.0.1:11434):",
         }.get(provider, "Base-URL (leer = offizieller Endpunkt):")
 
     @staticmethod
     def _base_url_default(provider: str) -> str:
         return {"ionos": "https://openai.inference.de-txl.ionos.com/v1",
-                "openai_compatible": "http://localhost:11434/v1"}.get(provider, "")
+                "openai_compatible": "http://localhost:8000/v1",
+                "ollama": "http://127.0.0.1:11434"}.get(provider, "")
 
     def _llm_wizard(self, provider: str) -> None:
         sec = "llm"
         if provider == "none":
             return
-        if provider in ("ionos", "openai_compatible"):
+        if provider in ("ionos", "openai_compatible", "ollama"):
             url = self.ui.input(self._base_url_hint(provider),
                                 self.get(sec, "base_url", "") or self._base_url_default(provider))
             if url is not None:
                 self.set(sec, "base_url", url.strip())
         else:
             self.set(sec, "base_url", "")
-        model = self.ui.input(self._model_hint(provider), self.get(sec, "model", ""))
+        model = self._pick_ollama_model() if provider == "ollama" else None
+        if model is None:
+            model = self.ui.input(self._model_hint(provider), self.get(sec, "model", ""))
         if model is not None:
             self.set(sec, "model", model.strip())
-        if provider != "openai_compatible" or self.ui.yesno("Braucht der Endpunkt einen API-Key?", default_no=True):
+        if provider == "ollama":
+            self.set(sec, "api_key", "")
+            if self.get(sec, "timeout_seconds", "30") in ("", "30"):
+                self.set(sec, "timeout_seconds", "300")
+            if self.get(sec, "max_body_chars", "4000") in ("", "4000"):
+                self.set(sec, "max_body_chars", "2000")
+        elif provider != "openai_compatible" or self.ui.yesno("Braucht der Endpunkt einen API-Key?", default_no=True):
             key = self.ui.password(f"API-Key (wird in {self.env_path} gespeichert):")
             if key:
                 self.set_secret(sec, "api_key", "MAILGUARD_LLM_KEY", key)
         if self.ui.yesno("Jetzt eine Testanfrage an die KI senden?"):
             self.test_llm()
+
+    def _pick_ollama_model(self) -> str | None:
+        """Offer the models installed in Ollama; None = ask by text input."""
+        from mailguard.llm.ollama_provider import OllamaProvider
+        try:
+            provider = OllamaProvider(base_url=self.get("llm", "base_url", ""), model="", timeout=5,
+                                      max_retries=0, max_output_tokens=10, temperature=0)
+            models = provider.list_models()
+            provider.close()
+        except Exception:
+            return None
+        if not models:
+            self.ui.msg("Ollama läuft, aber es ist noch kein Modell installiert.\n\n"
+                        "Im Container: ollama pull qwen3.5:4b")
+            return None
+        current = self.get("llm", "model", "")
+        return self.ui.radiolist("Installierte Ollama-Modelle:",
+                                 [(m, m, m == current or (not current and i == 0)) for i, m in enumerate(models)])
 
     def test_llm(self) -> None:
         try:

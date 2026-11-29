@@ -2,6 +2,7 @@
 
 ## Unveröffentlicht
 
+- Branch `local-llm` (Prototyp): lokales KI-Modell über Ollama (Standard: Qwen3.5 4B, CPU-only). Neuer Provider `ollama` (native API, Denkphase abgeschaltet, JSON-Schema), `scripts/install-ollama.sh`, Option im Installer mit angepassten Container-Ressourcen, Befehle `mailguard test-llm` und `mailguard local-llm`, Ollama im Konfigurationsmenü
 - Fix: Zielordner (Spam, Phishing, Verdacht, Lernordner) werden jetzt direkt beim Verbinden angelegt – auch im Dry-Run. Vorher entstanden sie erst bei der ersten verschobenen Mail, im Dry-Run nie.
 - IMAP-Server mit Namespace-Präfix (z. B. `INBOX.Spam`) werden automatisch erkannt
 

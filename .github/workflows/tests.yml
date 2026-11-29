@@ -22,4 +22,4 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: shellcheck create-lxc.sh install.sh update.sh
+      - run: shellcheck create-lxc.sh install.sh update.sh scripts/install-ollama.sh

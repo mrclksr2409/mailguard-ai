@@ -14,6 +14,17 @@ Eine feste Version installieren (empfohlen, sobald es Releases gibt):
 MG_REF=v0.1.0 bash -c "$(curl -fsSL https://raw.githubusercontent.com/mrclksr2409/mailguard-ai/v0.1.0/create-lxc.sh)"
 ```
 
+> **Branch `local-llm` – Prototyp mit lokalem KI-Modell.** Dieser Branch installiert zusätzlich
+> [Ollama](https://ollama.com) und das Modell **Qwen3.5 4B** im Container. Die KI-Analyse läuft dann
+> komplett lokal auf der CPU – ohne Grafikkarte, ohne API-Key, ohne dass Mailinhalte den Container
+> verlassen. Installation:
+>
+> ```bash
+> bash -c "$(curl -fsSL https://raw.githubusercontent.com/mrclksr2409/mailguard-ai/local-llm/create-lxc.sh)"
+> ```
+>
+> Details: [Lokales KI-Modell](#lokales-ki-modell-branch-local-llm).
+
 > **Status: Version 0.1 – frühe Testphase.** Neue Postfächer laufen standardmäßig im **Dry-Run**:
 > Es wird nur bewertet und geloggt, nichts verschoben. Erst wenn die Ergebnisse passen,
 > `dry_run = false` setzen.
@@ -165,6 +176,62 @@ systemd-Unit und den Befehl `mailguard` an. Vorhandene Konfiguration und Datenba
 
 ---
 
+## Lokales KI-Modell (Branch `local-llm`)
+
+Statt eines Cloud-Anbieters kann mailguard ein kleines Sprachmodell lokal über
+[Ollama](https://ollama.com) nutzen. Eine Grafikkarte ist nicht nötig: Die KI bewertet nur Mails in
+der Grauzone, da darf eine Antwort auch 20–60 Sekunden dauern.
+
+**Installation mit dem Einzeiler dieses Branches:** Das Menü fragt, ob das lokale Modell
+mitinstalliert werden soll (Standard: ja). Dann werden die Container-Ressourcen automatisch
+erhöht und Ollama samt Modell eingerichtet.
+
+| | mit lokalem Modell | ohne |
+|---|---|---|
+| RAM | 8192 MB | 1024 MB |
+| Cores | 4 | 2 |
+| Disk | 20 GB | 8 GB |
+
+Ohne Rückfragen: `MG_NONINTERACTIVE=1`, anderes Modell mit `MG_LLM_MODEL=gemma4:e4b`, ohne lokales
+Modell mit `MG_LOCAL_LLM=0`.
+
+**Nachträglich in einem bestehenden Container** (vorher `mailguard update local-llm`):
+
+```bash
+bash /opt/mailguard/scripts/install-ollama.sh            # Standard: qwen3.5:4b
+bash /opt/mailguard/scripts/install-ollama.sh phi4-mini  # anderes Modell
+```
+
+Das Skript installiert Ollama (lauscht nur auf `127.0.0.1`, also nicht im Netz erreichbar), lädt
+das Modell (ca. 3–4 GB), stellt die KI-Stufe in der `config.ini` um und schickt eine Testanfrage.
+
+**Testen und messen:**
+
+```bash
+mailguard test-llm                       # Beispiel-Phishing bewerten, Dauer anzeigen
+mailguard test meine-mail.eml --force-llm
+```
+
+**Was für lokale Modelle eingestellt wird** (`mailguard local-llm`):
+
+| Option | Wert | Grund |
+|---|---|---|
+| `provider` | `ollama` | native Ollama-API, damit die Denkphase abschaltbar ist |
+| `think` | `false` | die Denkphase würde auf der CPU Minuten dauern |
+| `timeout_seconds` | `300` | der erste Aufruf lädt das Modell erst in den RAM |
+| `max_body_chars` | `2000` | kürzerer Text = deutlich schnellere Antwort |
+| `context_length` | `4096` | reicht für Prompt und gekürzte Mail, spart RAM |
+| `llm_weight` | `4` | kleine Modelle irren öfter – ihr Urteil zählt etwas weniger |
+| `phishing_confidence` | `0.9` | Phishing-Ordner nur bei sehr sicherem Urteil |
+
+Ein anderes Ollama-Modell lässt sich jederzeit in `mailguard-config` unter **KI-Anbieter** wählen;
+das Menü zeigt die installierten Modelle an. Weitere Modelle: `ollama pull <name>`.
+
+> **Prototyp:** Qualität und Geschwindigkeit hängen stark von CPU und Modell ab. Bitte zunächst im
+> Dry-Run beobachten (`mailguard recent -v`), wie gut die Einschätzungen bei deinen Mails passen.
+
+---
+
 ## Konfiguration
 
 ### Per Menü (empfohlen)
@@ -251,7 +318,8 @@ dry_run = true
 | `ionos` | Modellname laut IONOS AI Model Hub | OpenAI-kompatible URL laut IONOS-Doku | IONOS-Token |
 | `openai` | z. B. `gpt-4o-mini` | leer | OpenAI-Key |
 | `anthropic` | z. B. `claude-opus-5-5` oder ein günstigeres Claude-Modell | leer | Anthropic-Key |
-| `openai_compatible` | z. B. `llama3.1:8b` | z. B. `http://192.168.1.20:11434/v1` (Ollama) | meist leer |
+| `ollama` | z. B. `qwen3.5:4b` | leer (= `http://127.0.0.1:11434`) | – |
+| `openai_compatible` | Modellname des Endpunkts | z. B. `http://192.168.1.20:8000/v1` (vLLM, LM Studio) | meist leer |
 | `none` | – | – | – (nur Stufe 1, Grauzone = Verdacht) |
 
 Die KI muss ein JSON-Objekt nach festem Schema zurückgeben; Antworten, die nicht passen, werden
@@ -298,6 +366,8 @@ journalctl -u mailguard -f            # Live-Log mit jeder Entscheidung
 | `mailguard allow add\|remove <adresse\|domain>` | Allowlist pflegen |
 | `mailguard block add\|remove <adresse\|domain>` | Blocklist pflegen |
 | `mailguard rescan <postfach> --days N` | Mails der letzten N Tage erneut bewerten (`--force`, `--dry-run`) |
+| `mailguard test-llm [datei.eml]` | Testanfrage an die KI, misst die Dauer |
+| `mailguard local-llm --model <name>` | KI-Stufe auf ein lokales Ollama-Modell umstellen |
 | `mailguard update [tag]` | Update (siehe unten) |
 | `mailguard backup <datei>` | Datenbank sichern |
 

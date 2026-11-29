@@ -181,3 +181,93 @@ def test_anthropic_refusal_is_invalid():
                           http_client=httpx2.Client(transport=httpx2.MockTransport(handler)))
     with pytest.raises(LLMInvalidResponse):
         p.complete("s", "u")
+
+
+# --- Ollama (native API) -------------------------------------------------------------
+
+def make_ollama(handler, **kw):
+    from mailguard.llm.ollama_provider import OllamaProvider
+    return OllamaProvider(base_url=kw.pop("base_url", "http://127.0.0.1:11434"), model="qwen3.5:4b",
+                          timeout=5, max_retries=kw.pop("max_retries", 0), max_output_tokens=400,
+                          temperature=0, context_length=4096, transport=httpx.MockTransport(handler), **kw)
+
+
+def ollama_response(content, thinking=None):
+    msg = {"role": "assistant", "content": content}
+    if thinking is not None:
+        msg["thinking"] = thinking
+    return httpx.Response(200, json={"model": "qwen3.5:4b", "message": msg, "done": True,
+                                     "prompt_eval_count": 812, "eval_count": 64,
+                                     "total_duration": 9_500_000_000})
+
+
+def test_ollama_request_shape():
+    seen = {}
+
+    def handler(request):
+        seen["path"] = request.url.path
+        seen["body"] = json.loads(request.content)
+        return ollama_response(json.dumps(VALID))
+
+    r = make_ollama(handler, base_url="http://127.0.0.1:11434/v1").complete("sys", "user")
+    body = seen["body"]
+    assert seen["path"] == "/api/chat"          # /v1 suffix tolerated
+    assert body["think"] is False and body["stream"] is False
+    assert body["format"]["required"][0] == "classification"
+    assert body["options"]["num_ctx"] == 4096 and body["options"]["num_predict"] == 400
+    assert r.input_tokens == 812 and parse_result(r.text).classification == "spam"
+
+
+def test_ollama_falls_back_without_think():
+    calls = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        calls.append("think" in body)
+        if "think" in body:
+            return httpx.Response(400, json={"error": '"llama3.2" does not support thinking'})
+        return ollama_response(json.dumps(VALID))
+
+    make_ollama(handler).complete("s", "u")
+    assert calls == [True, False]
+
+
+def test_ollama_text_around_json_still_parses():
+    # qwen3.5 may ignore "format" when thinking is off and wrap the JSON in prose
+    handler = lambda request: ollama_response("Hier meine Bewertung:\n```json\n" + json.dumps(VALID) + "\n```")
+    assert parse_result(make_ollama(handler).complete("s", "u").text).classification == "spam"
+
+
+def test_ollama_uses_thinking_channel_if_content_empty():
+    handler = lambda request: ollama_response("", thinking=json.dumps(VALID))
+    assert parse_result(make_ollama(handler).complete("s", "u").text).confidence == 0.7
+
+
+def test_ollama_missing_model_message():
+    handler = lambda request: httpx.Response(404, json={"error": "model 'qwen3.5:4b' not found"})
+    with pytest.raises(LLMError, match="ollama pull qwen3.5:4b"):
+        make_ollama(handler).complete("s", "u")
+
+
+def test_ollama_unreachable_message():
+    def handler(request):
+        raise httpx.ConnectError("refused")
+    with pytest.raises(LLMError, match="läuft der Dienst 'ollama'"):
+        make_ollama(handler).complete("s", "u")
+
+
+def test_local_llm_command_writes_valid_config(config_file, monkeypatch):
+    from pathlib import Path
+
+    import mailguard.cli as cli
+    from mailguard.cli import main
+    # the test process may run as root: never switch to the service user here
+    monkeypatch.setattr(cli, "_drop_privileges", lambda args: None)
+    from mailguard.config import load_config
+    path = config_file()
+    assert main(["--config", path, "--env-file", "/nonexistent", "local-llm", "--model", "qwen3.5:4b"]) == 0
+    cfg = load_config(path)
+    assert cfg.llm.provider == "ollama" and cfg.llm.model == "qwen3.5:4b"
+    assert cfg.llm.think is False and cfg.llm.timeout_seconds == 300
+    assert cfg.scoring.llm_weight == 4
+    assert "[mailbox:test]" in Path(path).read_text(encoding="utf-8")

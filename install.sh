@@ -80,6 +80,10 @@ msg_info "Datenbank initialisieren"
 run runuser -u "$MG_USER" -- "$MG_HOME/venv/bin/mailguard" migrate
 msg_ok "Datenbank bereit"
 
+if [[ "${MG_LOCAL_LLM:-0}" == "1" ]]; then
+  MG_OLLAMA_LOG="$LOG_FILE" bash "$MG_HOME/scripts/install-ollama.sh" "${MG_LLM_MODEL:-qwen3.5:4b}"
+fi
+
 msg_info "systemd-Dienst einrichten"
 install -m 644 "$MG_HOME/systemd/mailguard.service" /etc/systemd/system/mailguard.service
 run systemctl daemon-reload

@@ -204,7 +204,7 @@ def cmd_check_config(args) -> int:
 
 
 def cmd_test(args) -> int:
-    cfg = _load(args, check_secrets=not args.no_llm)
+    cfg = _load(args, check_secrets=False)  # offline test: mailbox passwords not needed
     setup_logging("DEBUG" if args.verbose else "WARNING")
     from mailguard.checks import CheckContext
     from mailguard.db import open_database
@@ -390,6 +390,74 @@ def cmd_update(args) -> int:
     return subprocess.call(cmd)
 
 
+LOCAL_LLM_SETTINGS = {
+    "llm": {
+        "provider": "ollama",
+        "api_key": "",
+        # CPU inference: the first request also loads the model into RAM
+        "timeout_seconds": "300",
+        "max_retries": "1",
+        "max_body_chars": "2000",
+        "max_output_tokens": "400",
+        "context_length": "4096",
+        "keep_alive": "24h",
+        "think": "false",
+        "temperature": "0",
+        "daily_request_limit": "0",
+    },
+    # small models err more often - weight their verdict more cautiously
+    "scoring": {"llm_weight": "4", "phishing_confidence": "0.9"},
+}
+
+
+def cmd_local_llm(args) -> int:
+    from mailguard.inifile import IniEditor, atomic_write
+    ed = IniEditor.load(args.config)
+    for section, values in LOCAL_LLM_SETTINGS.items():
+        for key, value in values.items():
+            ed.set(section, key, value)
+    ed.set("llm", "model", args.model)
+    ed.set("llm", "base_url", args.base_url)
+    atomic_write(args.config, ed.text(), owner="mailguard")
+    print(f"KI-Stufe auf lokales Modell {args.model} ({args.base_url}) umgestellt.")
+    print("Dienst neu starten: systemctl restart mailguard")
+    return 0
+
+
+def cmd_test_llm(args) -> int:
+    import time
+
+    # mailbox passwords are irrelevant for an AI test (fresh installations have none yet)
+    cfg = _load(args, check_secrets=False)
+    if cfg.llm.provider == "none":
+        print("Kein KI-Anbieter konfiguriert ([llm] provider)", file=sys.stderr)
+        return 1
+    from mailguard.llm import LLMGate, create_provider
+    from mailguard.message import parse_message
+    gate = LLMGate(cfg.llm, create_provider(cfg.llm))
+    raw = getattr(args, "raw_bytes", None) or (Path(args.file).read_bytes() if args.file else (
+        b"From: Paket Service <info@dhl-zustellung-info.example>\r\nSubject: Ihr Paket konnte nicht "
+        b"zugestellt werden\r\n\r\nSehr geehrter Kunde, Ihr Paket wartet. Bitte bestaetigen Sie Ihre "
+        b"Adresse und zahlen Sie 1,99 EUR Gebuehr innerhalb von 24 Stunden: "
+        b"http://dhl-paket.example/track\r\n"))
+    msg = parse_message(raw)
+    print(f"Anfrage an {cfg.llm.provider} / {cfg.llm.model} …", flush=True)
+    start = time.monotonic()
+    result, note = gate.classify(msg, [])
+    duration = time.monotonic() - start
+    gate.close()
+    if result is None:
+        print(f"Fehlgeschlagen nach {duration:.1f}s: {note}", file=sys.stderr)
+        return 1
+    print(f"  Klassifikation: {result.classification} (Confidence {result.confidence:.2f})")
+    print(f"  Begründung:     {result.summary}")
+    if result.indicators:
+        print(f"  Indikatoren:    {', '.join(result.indicators)}")
+    print(f"  Tokens:         {result.input_tokens} + {result.output_tokens}")
+    print(f"{result.classification} in {duration:.1f}s")
+    return 0
+
+
 def cmd_config(args) -> int:
     from mailguard.configui import run_ui
     return run_ui(args.config, args.env_file)
@@ -464,6 +532,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("ref", nargs="?", help="Branch oder Tag, z. B. v0.2.0")
     s.set_defaults(func=cmd_update)
 
+    s = sub.add_parser("test-llm", help="Testanfrage an die KI senden und Dauer messen")
+    s.add_argument("file", nargs="?", help="optionale .eml-Datei (sonst Beispiel-Phishing)")
+    s.set_defaults(func=cmd_test_llm)
+
+    s = sub.add_parser("local-llm", help="KI-Stufe auf ein lokales Ollama-Modell umstellen")
+    s.add_argument("--model", default="qwen3.5:4b")
+    s.add_argument("--base-url", default="http://127.0.0.1:11434")
+    s.set_defaults(func=cmd_local_llm)
+
     sub.add_parser("version", help="Version anzeigen").set_defaults(func=cmd_version)
     return p
 
@@ -473,7 +550,7 @@ SERVICE_USER = "mailguard"
 
 def _drop_privileges(args) -> None:
     """When called as root, run as the service user so DB/log files keep the right owner."""
-    if os.geteuid() != 0 or args.command in ("update", "version", "config"):
+    if os.geteuid() != 0 or args.command in ("update", "version", "config", "local-llm"):
         return
     import pwd
     try:
@@ -481,7 +558,7 @@ def _drop_privileges(args) -> None:
     except KeyError:
         return  # not installed as a service (e.g. development checkout)
     load_env_file(args.env_file)
-    if args.command == "test":
+    if args.command in ("test", "test-llm") and getattr(args, "file", None):
         args.raw_bytes = Path(args.file).read_bytes()
     os.setgroups([])
     os.setgid(pw.pw_gid)

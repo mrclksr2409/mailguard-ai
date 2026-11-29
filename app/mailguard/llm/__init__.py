@@ -24,6 +24,14 @@ def create_provider(cfg: LLMConfig, transport=None) -> LLMProvider | None:
             max_retries=cfg.max_retries, max_output_tokens=cfg.max_output_tokens,
             effort=cfg.effort, base_url=cfg.base_url,
         )
+    if cfg.provider == "ollama":
+        from mailguard.llm.ollama_provider import OllamaProvider
+        return OllamaProvider(
+            base_url=cfg.base_url, model=cfg.model, timeout=cfg.timeout_seconds,
+            max_retries=cfg.max_retries, max_output_tokens=cfg.max_output_tokens,
+            temperature=cfg.temperature, context_length=cfg.context_length,
+            keep_alive=cfg.keep_alive, think=cfg.think, transport=transport,
+        )
     from mailguard.llm.openai_compat import OpenAICompatibleProvider
     return OpenAICompatibleProvider(
         name=cfg.provider, base_url=cfg.base_url, api_key=cfg.api_key, model=cfg.model,
