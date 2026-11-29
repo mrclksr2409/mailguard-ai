@@ -44,18 +44,74 @@ def parse_authres(value: str) -> tuple[str, list[dict]]:
     return authserv, results
 
 
+def trusted_authserv_ids(value: str) -> set[str]:
+    """trusted_authserv_id may list several ids (mailboxes at different providers)."""
+    return {v.strip().lower() for v in (value or "").split(",") if v.strip()}
+
+
+def topmost_authserv(msg) -> str | None:
+    """authserv-id of the topmost Authentication-Results header (added by the receiving provider)."""
+    headers = msg.headers("Authentication-Results")
+    if not headers:
+        return None
+    authserv, results = parse_authres(headers[0])
+    if not authserv or not any(r["method"] in ("spf", "dkim", "dmarc") for r in results):
+        return None
+    return authserv
+
+
+def scan_authserv(mb, limit: int = 30):
+    """Connect to a mailbox and count the topmost authserv-ids of the newest mails.
+
+    Returns (Counter, number_of_mails). Raises on connection errors."""
+    from collections import Counter
+
+    from mailguard.collector import connect
+    from mailguard.message import parse_message
+    counts: Counter = Counter()
+    total = 0
+    client = connect(mb, timeout=30)
+    try:
+        client.select_folder(mb.watch_folders[0], readonly=True)
+        uids = sorted(client.search(["ALL"]))[-limit:]
+        for i in range(0, len(uids), 50):
+            for entry in client.fetch(uids[i:i + 50], [b"BODY.PEEK[HEADER]"]).values():
+                head = entry.get(b"BODY[HEADER]")
+                if not head:
+                    continue
+                total += 1
+                found = topmost_authserv(parse_message(head))
+                if found:
+                    counts[found] += 1
+    finally:
+        try:
+            client.logout()
+        except Exception:
+            pass
+    return counts, total
+
+
+def pick_authserv(counts, total: int) -> str | None:
+    """The clear majority id, or None if the result is ambiguous."""
+    if not counts:
+        return None
+    best, n = counts.most_common(1)[0]
+    return best if n >= max(3, 0.6 * total) else None
+
+
 def check(msg, ctx: CheckContext) -> CheckResult:
     res = CheckResult(NAME)
-    trusted = ctx.config.checks.trusted_authserv_id.lower()
-    if not trusted:
+    trusted_ids = trusted_authserv_ids(ctx.config.checks.trusted_authserv_id)
+    if not trusted_ids:
         res.skipped = True
         res.info("Kein trusted_authserv_id konfiguriert – Provider-Header werden ignoriert")
         return res
 
     for header in msg.headers("Authentication-Results"):
         authserv, results = parse_authres(header)
-        if authserv != trusted:
+        if authserv not in trusted_ids:
             continue
+        trusted = authserv
         parsed: dict = {"spf": None, "dkim": [], "dmarc": None, "arc": None}
         for r in results:
             m = r["method"]
@@ -84,5 +140,5 @@ def check(msg, ctx: CheckContext) -> CheckResult:
         res.info(f"Authentication-Results von {trusted}: {', '.join(summary) or 'leer'}")
         return res
 
-    res.info(f"Kein Authentication-Results-Header von {trusted} gefunden – eigene Prüfung")
+    res.info(f"Kein Authentication-Results-Header von {', '.join(sorted(trusted_ids))} gefunden – eigene Prüfung")
     return res

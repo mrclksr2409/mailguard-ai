@@ -218,7 +218,18 @@ def atomic_write(path: str, text: str, mode: int = 0o600, owner: str | None = No
     """Write via temp file + rename, keep restrictive permissions and owner."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(target.parent), prefix=f".{target.name}.")
+    try:
+        fd, tmp = tempfile.mkstemp(dir=str(target.parent), prefix=f".{target.name}.")
+    except PermissionError:
+        # e.g. the service user may write config.ini but not create files in /etc/mailguard
+        if target.exists() and os.access(target, os.W_OK):
+            with open(target, "r+", encoding="utf-8") as fh:
+                fh.write(text)
+                fh.truncate()
+                fh.flush()
+                os.fsync(fh.fileno())
+            return
+        raise
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)

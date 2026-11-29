@@ -662,9 +662,14 @@ class ConfigUI:
                     for n in CHECK_NAMES:
                         self.set(sec, n, "true" if n in chosen else "false")
             elif choice == "trusted_authserv_id":
+                if self.mailboxes() and self.ui.yesno("authserv-id automatisch aus empfangenen Mails ermitteln?\n\n"
+                                                      "(liest die Header der letzten 30 Mails jedes Postfachs)"):
+                    self.detect_authserv()
+                    continue
                 self.edit_text(sec, choice,
                                "authserv-id: erstes Wort im obersten Header 'Authentication-Results:' einer\n"
-                               "empfangenen Mail (vor dem Semikolon). Leer = Provider-Ergebnisse ignorieren.")
+                               "empfangenen Mail (vor dem Semikolon). Mehrere kommagetrennt.\n"
+                               "Leer = Provider-Ergebnisse ignorieren.")
             elif choice == "protected_domains":
                 self.edit_text(sec, choice, "Eigene Domains, kommagetrennt (Schutz vor Lookalike-Domains):")
             elif choice == "protected_names":
@@ -680,6 +685,30 @@ class ConfigUI:
             elif choice == "rdap_young_domain_days":
                 self.edit_number(sec, choice, "Link-Domains jünger als N Tage gelten als verdächtig (0 = aus):",
                                  0, minimum=0, maximum=3650)
+
+    def detect_authserv(self) -> None:
+        from mailguard.checks.authres import pick_authserv, scan_authserv
+        lines, chosen = [], set()
+        for name in self.mailboxes():
+            if not self.get_bool(f"mailbox:{name}", "enabled", True):
+                continue
+            try:
+                counts, total = scan_authserv(self._mailbox_config(name))
+            except Exception as exc:
+                lines.append(f"{name}: Verbindung fehlgeschlagen ({exc})")
+                continue
+            best = pick_authserv(counts, total)
+            if best:
+                chosen.add(best)
+                lines.append(f"{name}: {best} ({counts[best]} von {total} Mails)")
+            else:
+                lines.append(f"{name}: kein eindeutiges Ergebnis ({dict(counts.most_common(3)) or 'keine Header'})")
+        if not chosen:
+            self.ui.msg("Keine eindeutige authserv-id gefunden:\n\n" + "\n".join(lines))
+            return
+        value = ", ".join(sorted(chosen))
+        if self.ui.yesno("Ergebnis:\n\n" + "\n".join(lines) + f"\n\nAls authserv-id übernehmen?\n  {value}"):
+            self.set("checks", "trusted_authserv_id", value)
 
     def menu_learning(self) -> None:
         sec = "learning"

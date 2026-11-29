@@ -320,7 +320,15 @@ verworfen (dann gilt nur Stufe 1). Tages- und Token-Limits: `daily_request_limit
 
 ### `trusted_authserv_id` herausfinden
 
-Öffne den Quelltext einer empfangenen Mail und suche den obersten Header
+Am einfachsten automatisch – mailguard liest die Header der letzten Mails jedes Postfachs und
+schlägt den Wert vor (auch in `mailguard-config` unter **Prüfungen → authserv-id**):
+
+```bash
+mailguard detect-authserv
+```
+
+Liegen Postfächer bei verschiedenen Providern, werden mehrere IDs kommagetrennt eingetragen.
+Von Hand: Öffne den Quelltext einer empfangenen Mail und suche den obersten Header
 `Authentication-Results:`. Das erste Wort danach (vor dem Semikolon) ist die authserv-id,
 z. B. `Authentication-Results: mx.example.net; spf=pass …` → `mx.example.net`.
 Ohne diesen Wert prüft mailguard SPF/DKIM selbst.
@@ -351,7 +359,8 @@ journalctl -u mailguard -f            # Live-Log mit jeder Entscheidung
 | Befehl | Zweck |
 |---|---|
 | `mailguard-config` | Konfigurationsmenü (auch: `mailguard config`) |
-| `mailguard check-config` | Config prüfen, IMAP-Login, DNS und KI-Verbindung testen (`--notify`: Testbenachrichtigung) |
+| `mailguard check-config` | Config prüfen, IMAP-Login, DNS und KI-Verbindung testen (`--notify`: Testbenachrichtigung, `--fix`: veraltete Optionen entfernen) |
+| `mailguard detect-authserv [postfach]` | authserv-id des Providers aus empfangenen Mails ermitteln und eintragen |
 | `mailguard test <datei.eml>` | eine Mail offline bewerten und Begründung ausgeben (`--no-llm`, `--force-llm`, `--json`) |
 | `mailguard recent [-v]` | zuletzt bewertete Mails (mit `-v` inkl. Begründungen) |
 | `mailguard stats [--days 7]` | Anzahl Ham/Verdacht/Spam/Phishing, KI-Aufrufe, Tokens, Kostenschätzung |
@@ -416,7 +425,8 @@ statt erst nach einigen Wochen. Als Ham-Quelle möglichst einen Ordner wählen, 
 
 **Umstieg von früheren Versionen:** Der Ordner `Spam-Lernen` (`learn_spam_folder`) wird nicht mehr
 gebraucht. mailguard lernt die Mails darin noch als Spam, verschiebt sie nach `Spam` und löscht den
-dann leeren Ordner (im Dry-Run wird nur gelernt). Die Option kann danach aus der Config entfernt werden.
+dann leeren Ordner (im Dry-Run wird nur gelernt). Ist der Ordner weg, bietet `mailguard check-config`
+an, die veraltete Option aus der Config zu entfernen (ohne Rückfrage: `--fix`).
 
 ---
 

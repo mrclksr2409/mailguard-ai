@@ -2,6 +2,8 @@
 
 ## Unveröffentlicht
 
+- `mailguard detect-authserv`: ermittelt die authserv-id des Providers aus empfangenen Mails und trägt sie ein (auch im Menü); `trusted_authserv_id` akzeptiert mehrere IDs
+- `mailguard check-config` bietet an, die veraltete Option `learn_spam_folder` zu entfernen, sobald der Ordner abgearbeitet ist (`--fix` ohne Rückfrage)
 - Lernen aus Korrekturen: Zurückholen aus Spam/Phishing/Verdacht (auch in beliebige Ordner), Löschen und eigenes Einsortieren in den Spam-Ordner werden erkannt. Neuer Bayes-Filter (nur gehashte Wörter) und Absender-Reputation als Prüfungen; Allowlist erst nach drei Korrekturen. Befehle `mailguard learn status|bootstrap|reset`, Abschnitt `[learning]`
 - Der Lernordner `Spam-Lernen` entfällt: vorhandene Mails werden gelernt, nach Spam verschoben und der leere Ordner gelöscht
 - Lokales KI-Modell (Prototyp) über Ollama (Standard: Qwen3.5 4B, CPU-only). Neuer Provider `ollama` (native API, Denkphase abgeschaltet, JSON-Schema), `scripts/install-ollama.sh`, Option im Installer mit angepassten Container-Ressourcen, Befehle `mailguard test-llm` und `mailguard local-llm`, Ollama im Konfigurationsmenü

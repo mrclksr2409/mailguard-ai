@@ -142,15 +142,18 @@ def cmd_check_config(args) -> int:
         elif answer:
             ok("Spamhaus-Testabfrage erfolgreich")
     for mb in cfg.mailboxes:
-        if mb.learn_spam_folder:
+        if mb.learn_spam_folder and args.no_connect:
             warn(f"Postfach {mb.name}: learn_spam_folder wird nicht mehr benötigt – mailguard lernt jetzt "
                  f"aus deinen Verschiebungen. Der Ordner '{mb.learn_spam_folder}' wird abgearbeitet und "
                  "gelöscht; die Option kann aus der Config entfernt werden.")
     if not cfg.checks.trusted_authserv_id:
-        warn("trusted_authserv_id nicht gesetzt – Authentication-Results des Providers werden ignoriert")
+        warn("trusted_authserv_id nicht gesetzt – Authentication-Results des Providers werden ignoriert. "
+             "Automatisch ermitteln: mailguard detect-authserv")
 
     if not args.no_connect:
+        from mailguard.actions import FolderCache
         from mailguard.collector import connect
+        legacy_gone, legacy_pending = [], []
         for mb in cfg.mailboxes:
             if not mb.enabled:
                 warn(f"Postfach {mb.name}: deaktiviert")
@@ -160,6 +163,11 @@ def cmd_check_config(args) -> int:
                 caps = set(client.capabilities())
                 names = {f[2] for f in client.list_folders()}
                 missing = [f for f in mb.watch_folders if f not in names]
+                if mb.learn_spam_folder:
+                    if FolderCache().resolve(client, mb.learn_spam_folder) is None:
+                        legacy_gone.append(mb.name)
+                    else:
+                        legacy_pending.append(mb.name)
                 client.logout()
                 extras = [x for x, c in (("IDLE", b"IDLE"), ("MOVE", b"MOVE")) if c in caps]
                 ok(f"Postfach {mb.name}: Login OK ({', '.join(extras) or 'ohne IDLE/MOVE'}), "
@@ -171,6 +179,19 @@ def cmd_check_config(args) -> int:
             except Exception as exc:
                 fail(f"Postfach {mb.name}: {exc}")
                 problems += 1
+
+        for name in legacy_pending:
+            warn(f"Postfach {name}: alter Lernordner '{cfg.mailbox(name).learn_spam_folder}' existiert noch – "
+                 "mailguard arbeitet ihn ab und löscht ihn (bei Dry-Run erst, wenn Dry-Run aus ist)")
+        if legacy_gone:
+            label = ", ".join(legacy_gone)
+            if args.fix or _confirm(f"Veraltete Option learn_spam_folder bei {label} entfernen? "
+                                    "(Ordner ist bereits abgearbeitet)"):
+                _remove_option(args.config, [f"mailbox:{n}" for n in legacy_gone], "learn_spam_folder")
+                ok(f"Veraltete Option learn_spam_folder entfernt ({label}) – kein Neustart nötig")
+            else:
+                warn(f"Veraltete Option learn_spam_folder bei {label} – entfernen mit: "
+                     "mailguard check-config --fix")
 
         if cfg.llm.provider == "none":
             warn("KI-Analyse deaktiviert (provider = none) – Grauzone wird als Verdacht einsortiert")
@@ -205,6 +226,79 @@ def cmd_check_config(args) -> int:
         print(C(RED, f"{problems} Problem(e) gefunden."))
         return 1
     print(C(GREEN, "Alles in Ordnung.") + (" Dienst neu starten: systemctl restart mailguard"))
+    return 0
+
+
+def _confirm(question: str, default: bool = True) -> bool:
+    """Ask on an interactive terminal; never blocks scripts (returns False without a TTY)."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return False
+    answer = input(f"  ? {question} [{'J/n' if default else 'j/N'}] ").strip().lower()
+    return default if not answer else answer in ("j", "ja", "y", "yes")
+
+
+def _remove_option(config_path: str, sections: list[str], key: str) -> None:
+    from mailguard.inifile import IniEditor, atomic_write
+    ed = IniEditor.load(config_path)
+    for sec in sections:
+        ed.delete(sec, key)
+    atomic_write(config_path, ed.text(), owner="mailguard")
+
+
+def _set_option(config_path: str, section: str, key: str, value: str) -> None:
+    from mailguard.inifile import IniEditor, atomic_write
+    ed = IniEditor.load(config_path)
+    ed.set(section, key, value)
+    atomic_write(config_path, ed.text(), owner="mailguard")
+
+
+def cmd_detect_authserv(args) -> int:
+    from mailguard.checks.authres import pick_authserv, scan_authserv, trusted_authserv_ids
+
+    cfg = _load(args)
+    if args.mailbox:
+        try:
+            mailboxes = [cfg.mailbox(args.mailbox)]
+        except KeyError:
+            print(f"Postfach '{args.mailbox}' nicht in der Config", file=sys.stderr)
+            return 2
+    else:
+        mailboxes = [m for m in cfg.mailboxes if m.enabled]
+    print(C(BOLD, f"authserv-id ermitteln (je Postfach die letzten {args.limit} Mails)"))
+    chosen: set[str] = set()
+    for mb in mailboxes:
+        try:
+            counts, total = scan_authserv(mb, args.limit)
+        except Exception as exc:
+            fail(f"{mb.name}: Verbindung fehlgeschlagen: {exc}")
+            continue
+        if not counts:
+            warn(f"{mb.name}: keine Authentication-Results-Header in {total} Mails gefunden")
+            continue
+        best, n = counts.most_common(1)[0]
+        others = ", ".join(f"{k} ({v})" for k, v in counts.most_common()[1:4])
+        if pick_authserv(counts, total):
+            chosen.add(best)
+            ok(f"{mb.name}: {best}  ({n} von {total} Mails){' – außerdem: ' + others if others else ''}")
+        else:
+            warn(f"{mb.name}: kein eindeutiges Ergebnis – {best} ({n} von {total}){', ' + others if others else ''}")
+
+    if not chosen:
+        print("Keine eindeutige authserv-id gefunden – trusted_authserv_id bleibt unverändert.")
+        return 1
+    current = trusted_authserv_ids(cfg.checks.trusted_authserv_id)
+    if chosen == current:
+        ok(f"trusted_authserv_id ist bereits korrekt eingetragen: {', '.join(sorted(chosen))}")
+        return 0
+    value = ", ".join(sorted(chosen))
+    if current:
+        print(f"  Aktuell eingetragen: {', '.join(sorted(current))}")
+    if args.yes or _confirm(f"trusted_authserv_id = {value} in die Config schreiben?"):
+        _set_option(args.config, "checks", "trusted_authserv_id", value)
+        ok(f"trusted_authserv_id = {value} gespeichert")
+        print("  Wirksam nach: systemctl restart mailguard")
+    else:
+        print(f"  Nicht gespeichert. Von Hand: [checks] trusted_authserv_id = {value}")
     return 0
 
 
@@ -574,7 +668,14 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("check-config", help="Config prüfen, IMAP-Login und KI testen")
     s.add_argument("--no-connect", action="store_true", help="keine IMAP-/KI-Verbindung testen")
     s.add_argument("--notify", action="store_true", help="zusätzlich Testbenachrichtigung senden")
+    s.add_argument("--fix", action="store_true", help="veraltete Optionen ohne Rückfrage entfernen")
     s.set_defaults(func=cmd_check_config)
+
+    s = sub.add_parser("detect-authserv", help="authserv-id des Providers aus empfangenen Mails ermitteln")
+    s.add_argument("mailbox", nargs="?", help="nur dieses Postfach (Default: alle)")
+    s.add_argument("--limit", type=int, default=30, help="so viele neueste Mails je Postfach auswerten")
+    s.add_argument("-y", "--yes", action="store_true", help="ohne Rückfrage in die Config schreiben")
+    s.set_defaults(func=cmd_detect_authserv)
 
     s = sub.add_parser("test", help="eine .eml-Datei offline bewerten")
     s.add_argument("file")
