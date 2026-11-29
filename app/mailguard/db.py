@@ -71,6 +71,40 @@ MIGRATIONS: list[str] = [
         PRIMARY KEY (mailbox, folder)
     );
     """,
+    # 2: learning from corrections (Bayes, reputation, tracked items)
+    """
+    CREATE TABLE kv (
+        key    TEXT PRIMARY KEY,
+        value  TEXT NOT NULL
+    );
+    CREATE TABLE bayes_tokens (
+        token  INTEGER PRIMARY KEY,
+        spam   INTEGER NOT NULL DEFAULT 0,
+        ham    INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE reputation (
+        sender      TEXT PRIMARY KEY,
+        score       REAL NOT NULL DEFAULT 0,
+        ham         INTEGER NOT NULL DEFAULT 0,
+        spam        INTEGER NOT NULL DEFAULT 0,
+        updated_at  TEXT NOT NULL
+    );
+    CREATE TABLE learn_items (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        mailbox     TEXT NOT NULL,
+        message_id  TEXT NOT NULL,
+        from_addr   TEXT,
+        verdict     TEXT NOT NULL,
+        folder      TEXT NOT NULL DEFAULT '',
+        tokens      TEXT NOT NULL DEFAULT '[]',
+        trained     TEXT,
+        state       TEXT NOT NULL DEFAULT 'open',
+        created_at  TEXT NOT NULL,
+        updated_at  TEXT NOT NULL,
+        UNIQUE (mailbox, message_id)
+    );
+    CREATE INDEX idx_learn_items_open ON learn_items(mailbox, state);
+    """,
 ]
 
 

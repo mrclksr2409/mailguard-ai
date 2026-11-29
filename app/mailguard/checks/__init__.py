@@ -51,6 +51,13 @@ class CheckContext:
     db: "Database | None" = None
     state: dict[str, Any] = field(default_factory=dict)
     http_client: Any = None  # httpx.Client for RDAP lookups (optional)
+    learner: Any = None      # mailguard.learning.Learner (created lazily)
+
+    def get_learner(self):
+        if self.learner is None and self.db is not None:
+            from mailguard.learning import Learner
+            self.learner = Learner(self.db, self.config.learning)
+        return self.learner
 
 
 # --- domain helpers -----------------------------------------------------------
@@ -89,10 +96,11 @@ def domain_of(addr: str) -> str:
 
 def _registry() -> list[tuple[str, Callable[["ParsedMessage", CheckContext], CheckResult]]]:
     from mailguard.checks import (
-        arc, attachments, authres, dkim_check, dmarc, dnsbl, headers, lists, lookalike, spf_check, urls,
+        arc, attachments, authres, bayes, dkim_check, dmarc, dnsbl, headers, lists, lookalike, reputation,
+        spf_check, urls,
     )
     modules = [authres, spf_check, dkim_check, dmarc, arc, headers, lookalike, dnsbl, urls,
-               attachments, lists]
+               attachments, reputation, bayes, lists]
     return [(m.NAME, m.check) for m in modules]
 
 

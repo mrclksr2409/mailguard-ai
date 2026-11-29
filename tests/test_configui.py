@@ -247,3 +247,18 @@ def test_disable_dry_run_needs_confirmation(paths):
     app = ConfigUI(ui, str(cfg), str(env))
     app.run()
     assert app.ini.get("mailbox:m", "dry_run") == "false"
+
+
+def test_learning_menu(paths):
+    cfg, env = paths
+    ui = ScriptedUI([
+        ("menu", "3"), ("menu", "learning"),
+        ("menu", "allow_after_corrections"), ("input", "0"),
+        ("menu", "autolearn"),
+        ("menu", None), ("menu", None),
+        ("menu", "9"), ("yesno", True),
+    ])
+    ConfigUI(ui, str(cfg), str(env)).run()
+    loaded = load_config(str(cfg), check_secrets=False)
+    assert loaded.learning.allow_after_corrections == 0
+    assert loaded.learning.autolearn is False

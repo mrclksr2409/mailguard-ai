@@ -39,7 +39,8 @@ CHECK_LABELS = {
     "authres": "Authentication-Results des Providers", "spf": "SPF", "dkim": "DKIM",
     "dmarc": "DMARC", "arc": "ARC (Weiterleitungen)", "headers": "Header-Anomalien",
     "lookalike": "Lookalike-Domains", "dnsbl": "DNS-Blocklisten", "urls": "Link-Analyse",
-    "attachments": "Anhänge", "lists": "Allow-/Blocklisten",
+    "attachments": "Anhänge", "reputation": "Absender-Reputation (gelernt)",
+    "bayes": "Bayes-Filter (gelernt)", "lists": "Allow-/Blocklisten",
 }
 PROVIDER_LABELS = {
     "none": "Keine KI (nur technische Prüfungen)",
@@ -325,8 +326,7 @@ class ConfigUI:
         for key, value in (("host", host.strip()), ("port", "993"), ("ssl", "true"),
                            ("username", username.strip()), ("watch_folders", "INBOX"),
                            ("spam_folder", "Spam"), ("phishing_folder", "Phishing"),
-                           ("suspect_folder", "Verdacht"), ("learn_spam_folder", "Spam-Lernen"),
-                           ("dry_run", "true")):
+                           ("suspect_folder", "Verdacht"), ("dry_run", "true")):
             self.ini.set(sec, key, value)
         self.set_secret(sec, "password", env_name_for(name), password)
         self.dirty = True
@@ -399,7 +399,6 @@ class ConfigUI:
             ssl = self.get_bool(sec, "ssl", True)
             dry = self.get_bool(sec, "dry_run", self.get_bool("general", "dry_run", True))
             has_pw = bool(self.resolve(self.get(sec, "password", "")))
-            learn = self.get(sec, "learn_spam_folder", "") or "(aus)"
             items = [
                 ("host", f"Server:          {self.get(sec, 'host', '')}"),
                 ("port", f"Port:            {self.get(sec, 'port', 993 if ssl else 143)}"),
@@ -412,7 +411,7 @@ class ConfigUI:
                 ("spam_folder", f"Spam-Ordner:     {self.get(sec, 'spam_folder', 'Spam')}"),
                 ("phishing_folder", f"Phishing-Ordner: {self.get(sec, 'phishing_folder', 'Phishing')}"),
                 ("suspect_folder", f"Verdacht-Ordner: {self.get(sec, 'suspect_folder', 'Verdacht')}"),
-                ("learn_spam_folder", f"Lernordner:      {learn}"),
+                ("learn", f"Aus meinen Verschiebungen lernen: {_yn(self.get_bool(sec, 'learn', True))}"),
                 ("move_suspect", f"Verdacht verschieben: {_yn(self.get_bool(sec, 'move_suspect', True))}"),
                 ("set_flags", f"IMAP-Keywords setzen: {_yn(self.get_bool(sec, 'set_flags', True))}"),
                 ("initial_scan_days", f"Beim Erststart Tage nachbewerten: {self.get(sec, 'initial_scan_days', 0)}"),
@@ -451,13 +450,10 @@ class ConfigUI:
             elif choice in ("spam_folder", "phishing_folder", "suspect_folder"):
                 self.edit_text(sec, choice, "Ordnername (wird bei Bedarf angelegt):",
                                getattr(MailboxConfig(name=name), choice), allow_empty=False)
-            elif choice == "learn_spam_folder":
-                self.edit_text(sec, "learn_spam_folder",
-                               "Lernordner: dorthin verschobene Mails werden als Spam gelernt.\nLeer = aus.", "")
             elif choice == "initial_scan_days":
                 self.edit_number(sec, "initial_scan_days", "Beim allerersten Start Mails der letzten N Tage "
                                  "bewerten (0 = nur neue):", 0, minimum=0, maximum=365)
-            elif choice in ("move_suspect", "set_flags", "enabled"):
+            elif choice in ("move_suspect", "set_flags", "enabled", "learn"):
                 self.toggle(sec, choice, True)
             elif choice == "dry_run":
                 if dry and not self.ui.yesno("Dry-Run ausschalten?\n\nDann werden Mails in diesem Postfach "
@@ -654,6 +650,7 @@ class ConfigUI:
                 ("allow_senders", f"Feste Allowlist: {self.get(sec, 'allow_senders', '') or '-'}"),
                 ("block_senders", f"Feste Blocklist: {self.get(sec, 'block_senders', '') or '-'}"),
                 ("rdap_young_domain_days", f"Junge Link-Domains prüfen (Tage, 0 = aus): {self.get(sec, 'rdap_young_domain_days', 0)}"),
+                ("learning", "→ Lernen aus Korrekturen"),
             ]
             choice = self.ui.menu("Prüfungen (Stufe 1)", items, default=choice)
             if choice is None:
@@ -678,9 +675,39 @@ class ConfigUI:
             elif choice in ("allow_senders", "block_senders"):
                 self.edit_text(sec, choice, "Adressen oder Domains, kommagetrennt.\n"
                                             "(Gelernte Einträge: mailguard list allow|block)")
+            elif choice == "learning":
+                self.menu_learning()
             elif choice == "rdap_young_domain_days":
                 self.edit_number(sec, choice, "Link-Domains jünger als N Tage gelten als verdächtig (0 = aus):",
                                  0, minimum=0, maximum=3650)
+
+    def menu_learning(self) -> None:
+        sec = "learning"
+        choice = None
+        while True:
+            allow = self.get(sec, "allow_after_corrections", 3)
+            items = [
+                ("autolearn", f"Eindeutige Fälle automatisch lernen: {_yn(self.get_bool(sec, 'autolearn', True))}"),
+                ("allow_after_corrections",
+                 f"Allowlist nach Korrekturen: {'nie' if allow == '0' else f'ab {allow}× zurückgeholt'}"),
+                ("bayes_min_messages", f"Bayes aktiv ab je {self.get(sec, 'bayes_min_messages', 20)} Spam/Ham"),
+                ("confirm_after_days", f"Unberührt im Spam-Ordner = bestätigt nach {self.get(sec, 'confirm_after_days', 14)} Tagen"),
+            ]
+            choice = self.ui.menu("Lernen aus deinen Verschiebungen:\n"
+                                  "Zurückholen = erwünscht, Löschen/in Spam ziehen = Spam", items, default=choice)
+            if choice is None:
+                return
+            if choice == "autolearn":
+                self.toggle(sec, "autolearn", True)
+            elif choice == "allow_after_corrections":
+                self.edit_number(sec, choice, "Absender nach so vielen zurückgeholten Mails auf die Allowlist "
+                                              "setzen (0 = nie, nur Reputation):", 3, minimum=0, maximum=100)
+            elif choice == "bayes_min_messages":
+                self.edit_number(sec, choice, "Bayes-Filter wird aktiv, sobald er je so viele Spam- und "
+                                              "Ham-Mails gelernt hat:", 20, minimum=1, maximum=1000)
+            elif choice == "confirm_after_days":
+                self.edit_number(sec, choice, "Spam, der so viele Tage unberührt im Spam-Ordner liegt, gilt als "
+                                              "bestätigt:", 14, minimum=1, maximum=365)
 
     # -- scoring ---------------------------------------------------------------
 

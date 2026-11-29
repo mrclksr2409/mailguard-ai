@@ -7,7 +7,7 @@ import ssl
 import threading
 import time
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 from imapclient import IMAPClient
 
@@ -17,6 +17,7 @@ from mailguard.config import Config, MailboxConfig
 from mailguard.db import Database
 from mailguard.dnsutil import DNSClient
 from mailguard.engine import HAM, PHISHING, SPAM, SUSPECT, VERDICT_LABELS, evaluate
+from mailguard.learning import Learner, tokenize
 from mailguard.llm import LLMGate
 from mailguard.message import parse_message
 from mailguard.notify import Notifier
@@ -27,6 +28,8 @@ FETCH_BATCH = 20
 MAX_MESSAGE_BYTES = 25 * 1024 * 1024
 IDLE_MAX_SECONDS = 25 * 60  # RFC 2177: re-issue IDLE at least every 29 minutes
 IDLE_CHECK_SLICE = 5
+TRASH_NAMES = {"trash", "papierkorb", "gelöschte elemente", "gelöschte objekte", "deleted items",
+               "deleted messages", "gelöscht", "deleted", "bin"}
 
 
 @dataclass
@@ -37,9 +40,15 @@ class Services:
     llm: LLMGate
     notifier: Notifier | None = None
     http_client: object = None
+    learner: Learner | None = None
+
+    def __post_init__(self) -> None:
+        if self.learner is None and self.db is not None:
+            self.learner = Learner(self.db, self.config.learning)
 
     def check_context(self) -> CheckContext:
-        return CheckContext(config=self.config, dns=self.dns, db=self.db, http_client=self.http_client)
+        return CheckContext(config=self.config, dns=self.dns, db=self.db, http_client=self.http_client,
+                            learner=self.learner)
 
 
 def connect(mb: MailboxConfig, timeout: float = 60.0) -> IMAPClient:
@@ -61,6 +70,8 @@ class MailboxWorker(threading.Thread):
         self.caps: set[bytes] = set()
         self.folders = actions.FolderCache()
         self.log = logging.getLogger(f"mailguard.mailbox.{mb.name}")
+        self._last_move_check = 0.0
+        self._legacy_done = False
 
     # -- lifecycle --------------------------------------------------------
 
@@ -99,8 +110,7 @@ class MailboxWorker(threading.Thread):
         """Create all configured target folders right away - also in dry-run,
         so the learning folder can be used and the structure is visible."""
         assert self.client is not None
-        targets = [("Spam", self.mb.spam_folder), ("Phishing", self.mb.phishing_folder),
-                   ("Lernordner", self.mb.learn_spam_folder)]
+        targets = [("Spam", self.mb.spam_folder), ("Phishing", self.mb.phishing_folder)]
         if self.mb.move_suspect:
             targets.append(("Verdacht", self.mb.suspect_folder))
         for label, name in targets:
@@ -151,8 +161,11 @@ class MailboxWorker(threading.Thread):
     def cycle(self) -> None:
         for folder in self.mb.watch_folders:
             self.process_folder(folder)
-        if self.mb.learn_spam_folder:
-            self.process_learn_folder()
+        if self.mb.learn_spam_folder and not self._legacy_done:
+            self.drain_legacy_learn_folder()
+        if self.mb.learn and self.s.learner is not None:
+            self.watch_spam_arrivals()
+            self.check_moved_items()
 
     def _select(self, folder: str) -> tuple[int, int]:
         assert self.client is not None
@@ -228,19 +241,23 @@ class MailboxWorker(threading.Thread):
         assert self.client is not None
         msg = parse_message(raw)
 
-        # user moved a mail we filtered back into the inbox -> learn sender as trusted
+        # user moved a mail we filtered back into a watched folder -> correction, never re-filter it
         previous = self.s.db.last_verdict_for_message_id(self.mb.name, msg.message_id)
-        if previous in (SPAM, PHISHING, SUSPECT) and msg.from_addr:
-            added = self.s.db.list_add("allow", msg.from_addr, "learned",
-                                       note=f"aus {VERDICT_LABELS[previous]} zurückverschoben")
-            self.log.info("Gelernt: %s als vertrauenswürdig (Mail aus %s zurückverschoben)%s",
-                          msg.from_addr, VERDICT_LABELS[previous], "" if added else " – bereits bekannt")
+        if previous in (SPAM, PHISHING, SUSPECT):
+            note = "Vom Nutzer zurückgeholt"
+            learner = self.s.learner if self.mb.learn else None
+            if learner is not None:
+                info = learner.ham_correction(self.mb.name, learner.item(self.mb.name, msg.message_id), msg=msg)
+                note += f" – gelernt ({info['corrections']}. Korrektur für {info['address'] or '?'})"
+                if info["allowlisted"]:
+                    note += ", jetzt auf der Allowlist"
+            self.log.info("UID %d %s: %s aus %s zurückgeholt – %s", uid, folder, msg.from_addr or "?",
+                          VERDICT_LABELS[previous], note)
             self.s.db.record_message(
                 mailbox=self.mb.name, folder=folder, uidvalidity=uidvalidity, uid=uid,
                 message_id=msg.message_id, from_addr=msg.from_addr, from_domain=msg.from_domain,
                 subject=msg.subject, score=0, verdict=HAM, llm_used=False, llm_class=None,
-                llm_conf=None, reasons=["Vom Nutzer zurückverschoben – Absender gelernt"],
-                action="learn:allow", dry_run=self.mb.dry_run,
+                llm_conf=None, reasons=[note], action="learn:ham", dry_run=self.mb.dry_run,
             )
             if self.mb.set_flags and not self.mb.dry_run:
                 try:
@@ -249,12 +266,15 @@ class MailboxWorker(threading.Thread):
                     pass
             return
 
-        verdict = evaluate(msg, self.s.check_context(), self.s.llm)
+        ctx = self.s.check_context()
+        verdict = evaluate(msg, ctx, self.s.llm)
         planned = actions.planned_action(self.mb, verdict)
         if self.mb.dry_run:
             action = f"dry-run:{planned}"
         else:
             action = actions.apply(self.client, self.caps, self.folders, self.mb, uid, verdict)
+        if self.mb.learn and self.s.learner is not None:
+            self._learn_from_verdict(msg, verdict, ctx, action)
 
         reasons = verdict.reasons()
         self.s.db.record_message(
@@ -278,37 +298,217 @@ class MailboxWorker(threading.Thread):
             self.s.notifier.send(mailbox=self.mb.name, verdict=verdict, from_addr=msg.from_addr,
                                  subject=msg.subject, dry_run=self.mb.dry_run)
 
-    def process_learn_folder(self) -> None:
+    # -- learning ------------------------------------------------------------
+
+    def _learn_from_verdict(self, msg, verdict, ctx, action: str) -> None:
+        """Autolearn very clear cases and remember filed mails for later corrections."""
+        learner = self.s.learner
+        cfg = self.s.config.learning
+        hashes = ctx.state.get("token_hashes") or learner.hash_tokens(tokenize(msg))
+        bayes_points = sum(c.score for c in verdict.checks if c.name == "bayes")
+        clear_score = verdict.stage1_score - bayes_points  # never learn from the filter's own opinion
+        trained = None
+        if cfg.autolearn and not verdict.decisive:
+            if verdict.category == HAM and clear_score <= cfg.autolearn_ham_below:
+                trained = "ham"
+            elif clear_score >= cfg.autolearn_spam_from:
+                trained = "spam"
+            if trained:
+                learner.train(hashes, trained)
+        moved_to = ""
+        if "move:" in action and not action.startswith("dry-run"):
+            moved_to = action.split("move:", 1)[1].split("(", 1)[0].split("+", 1)[0]
+        if moved_to or trained:
+            learner.remember(self.mb.name, msg.message_id, msg.from_addr, verdict.category, moved_to,
+                             hashes, trained)
+
+    def _arrival_state_key(self, folder: str) -> str:
+        return f"arrivals:{folder}"
+
+    def watch_spam_arrivals(self) -> None:
+        """Mails the user (or the provider) puts into the spam folder are learned as spam."""
         assert self.client is not None
-        folder = self.mb.learn_spam_folder
-        try:
-            real = self.folders.ensure(self.client, folder)
-            uidvalidity, uidnext = self._select(real)
-        except Exception as exc:
-            self.log.debug("Lernordner %s nicht verfügbar: %s", folder, exc)
+        learner = self.s.learner
+        names = []
+        for name in (self.mb.spam_folder, self.mb.phishing_folder):
+            real = self.folders.resolve(self.client, name) if name else None
+            if real and real not in names:
+                names.append(real)
+        for real in names:
+            try:
+                info = self.client.select_folder(real, readonly=True)
+            except Exception as exc:
+                self.log.debug("Ordner %s nicht lesbar: %s", real, exc)
+                continue
+            uidvalidity = int(info.get(b"UIDVALIDITY", 0))
+            uidnext = int(info.get(b"UIDNEXT") or 1)
+            key = self._arrival_state_key(real)
+            state = self.s.db.get_state(self.mb.name, key, table="learn_state")
+            if state is None or state[0] != uidvalidity:
+                self.s.db.set_state(self.mb.name, key, uidvalidity, uidnext - 1, table="learn_state")
+                continue
+            last_uid = state[1]
+            if uidnext - 1 <= last_uid:
+                continue
+            uids = sorted(u for u in self.client.search(["UID", f"{last_uid + 1}:*"]) if u > last_uid)
+            for i in range(0, len(uids), FETCH_BATCH):
+                batch = uids[i:i + FETCH_BATCH]
+                headers = self.client.fetch(batch, [b"BODY.PEEK[HEADER]"])
+                foreign = []
+                for uid in batch:
+                    head = parse_message(headers.get(uid, {}).get(b"BODY[HEADER]") or b"")
+                    item = learner.item(self.mb.name, head.message_id)
+                    if item is not None and item.folder and item.state == "open":
+                        continue  # filed there by mailguard itself
+                    foreign.append(uid)
+                bodies = self.client.fetch(foreign, [b"BODY.PEEK[]"]) if foreign else {}
+                for uid in batch:
+                    raw = bodies.get(uid, {}).get(b"BODY[]")
+                    if raw:
+                        try:
+                            msg = parse_message(raw)
+                            # may also come from the provider's own spam filter: reputation only half
+                            learner.spam_signal(self.mb.name, msg=msg, folder=real, weight=0.5)
+                            self.log.info("Gelernt: Mail von %s liegt im Ordner %s → Spam",
+                                          msg.from_addr or "?", real)
+                        except Exception:
+                            self.log.exception("Lernen aus %s UID %d fehlgeschlagen", real, uid)
+                    self.s.db.set_state(self.mb.name, key, uidvalidity, uid, table="learn_state")
+
+    def _message_ids_in(self, folder: str, since_ts: str) -> set[str]:
+        """Message-IDs of all mails in folder that arrived around/after since_ts (one FETCH per 200)."""
+        assert self.client is not None
+        self.client.select_folder(folder, readonly=True)
+        since = (datetime.strptime(since_ts[:10], "%Y-%m-%d").date() - timedelta(days=2))
+        uids = sorted(self.client.search(["SINCE", since]))
+        ids: set[str] = set()
+        for i in range(0, len(uids), 200):
+            data = self.client.fetch(uids[i:i + 200], [b"BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]"])
+            for entry in data.values():
+                for key, value in entry.items():
+                    if isinstance(key, bytes) and key.startswith(b"BODY[") and value:
+                        mid = parse_message(value).message_id
+                        if mid:
+                            ids.add(mid.lower())
+        return ids
+
+    def _is_trash(self, flags, name: str) -> bool:
+        if any(f in (b"\\Trash", "\\Trash") for f in flags or ()):
+            return True
+        leaf = name.replace(".", "/").split("/")[-1].strip().lower()
+        return leaf in TRASH_NAMES
+
+    def check_moved_items(self, force: bool = False) -> None:
+        """Find out what the user did with mails mailguard filed away."""
+        assert self.client is not None
+        if self.mb.dry_run:
+            return  # nothing was moved
+        cfg = self.s.config.learning
+        if not force and time.monotonic() - self._last_move_check < cfg.check_interval:
             return
-        state = self.s.db.get_state(self.mb.name, folder, table="learn_state")
-        last_uid = state[1] if state and state[0] == uidvalidity else 0
-        if uidnext - 1 <= last_uid:
+        self._last_move_check = time.monotonic()
+        learner = self.s.learner
+        items = learner.open_items(self.mb.name)
+        if not items:
             return
-        uids = sorted(u for u in self.client.search(["UID", f"{last_uid + 1}:*"]) if u > last_uid)
-        if not uids:
+        now = time.time()
+        missing = []
+        by_folder: dict[str, list] = {}
+        for it in items:
+            by_folder.setdefault(it.folder, []).append(it)
+        for folder, its in by_folder.items():
+            real = self.folders.resolve(self.client, folder)
+            if real is None:
+                missing.extend(its)
+                continue
+            present = self._message_ids_in(real, min(it.created_at for it in its))
+            for it in its:
+                if it.message_id.lower() in present:
+                    created = _parse_ts(it.created_at)
+                    if created and now - created > cfg.confirm_after_days * 86400:
+                        learner.confirm(it, explicit=False)
+                else:
+                    missing.append(it)
+        if not missing:
             return
-        data = self.client.fetch(uids, [b"BODY.PEEK[HEADER]"])
-        for uid in uids:
-            raw = data.get(uid, {}).get(b"BODY[HEADER]")
-            if raw:
-                msg = parse_message(raw)
-                if msg.from_addr:
-                    self.s.db.list_add("block", msg.from_addr, "learned", note=f"Lernordner {folder}")
-                    self.log.info("Gelernt: %s wird geblockt (Lernordner)", msg.from_addr)
+
+        folders = [(flags, name) for flags, _d, name in self.client.list_folders()
+                   if not any(f in (b"\\Noselect", "\\Noselect") for f in flags or ())]
+        spam_like = {self.folders.resolve(self.client, n) for n in (self.mb.spam_folder, self.mb.phishing_folder) if n}
+        remaining = {it.message_id: it for it in missing}
+        found: dict[str, tuple[str, bool]] = {}
+        for flags, name in folders:
+            if not remaining:
+                break
+            try:
+                self.client.select_folder(name, readonly=True)
+            except Exception:
+                continue
+            for mid in list(remaining):
+                if self.client.search(["HEADER", "Message-ID", mid]):
+                    found[mid] = (name, self._is_trash(flags, name))
+                    del remaining[mid]
+
+        for mid, it in {m.message_id: m for m in missing}.items():
+            where = found.get(mid)
+            if where is None or where[1] or where[0] in spam_like:
+                learner.confirm(it, explicit=True)
+                what = "gelöscht" if where is None or where[1] else f"nach {where[0]} verschoben"
+                self.log.info("Gelernt: Mail von %s wurde %s → Spam bestätigt", it.from_addr or "?", what)
+            else:
+                info = learner.ham_correction(self.mb.name, it)
+                self.log.info("Gelernt: Mail von %s aus %s nach %s verschoben → erwünscht (%d. Korrektur%s)",
+                              it.from_addr or "?", it.folder, where[0], info["corrections"],
+                              ", jetzt auf der Allowlist" if info["allowlisted"] else "")
+
+    def drain_legacy_learn_folder(self) -> None:
+        """The separate learning folder is no longer needed: learn its mails, move them to
+        the spam folder and delete the (then empty) folder."""
+        assert self.client is not None
+        name = self.mb.learn_spam_folder
+        real = self.folders.resolve(self.client, name)
+        if real is None:
+            self._legacy_done = True
+            return
+        self.client.select_folder(real, readonly=self.mb.dry_run)
+        uids = sorted(self.client.search(["ALL"]))
+        learner = self.s.learner if self.mb.learn else None
+        if uids:
+            data = self.client.fetch(uids, [b"BODY.PEEK[]"])
+            for uid in uids:
+                raw = data.get(uid, {}).get(b"BODY[]")
+                if raw and learner is not None:
+                    msg = parse_message(raw)
+                    existing = learner.item(self.mb.name, msg.message_id)
+                    if existing is None or existing.state != "spam":
+                        learner.spam_signal(self.mb.name, msg=msg, folder=real)
                 if not self.mb.dry_run and self.mb.spam_folder:
-                    try:
-                        spam = self.folders.ensure(self.client, self.mb.spam_folder)
-                        actions._move(self.client, uid, spam, self.caps)
-                    except Exception as exc:
-                        self.log.warning("Verschieben aus Lernordner fehlgeschlagen: %s", exc)
-            self.s.db.set_state(self.mb.name, folder, uidvalidity, uid, table="learn_state")
+                    spam = self.folders.ensure(self.client, self.mb.spam_folder)
+                    actions._move(self.client, uid, spam, self.caps)
+            self.log.info("Alter Lernordner %s: %d Mail(s) gelernt%s", real, len(uids),
+                          "" if self.mb.dry_run else f" und nach {self.mb.spam_folder} verschoben")
+        if self.mb.dry_run:
+            self.log.info("Lernordner %s wird nicht mehr benötigt – wird gelöscht, sobald Dry-Run aus ist", real)
+            self._legacy_done = True
+            return
+        if self.client.search(["ALL"]):
+            return  # not empty (yet) - try again next cycle
+        self.client.select_folder(self.mb.watch_folders[0], readonly=True)
+        try:
+            self.client.delete_folder(real)
+            self.folders.names = None
+            self.log.info("Lernordner %s wird nicht mehr benötigt und wurde gelöscht", real)
+        except Exception as exc:
+            self.log.warning("Lernordner %s konnte nicht gelöscht werden: %s", real, exc)
+        self._legacy_done = True
+
+
+def _parse_ts(value: str) -> float | None:
+    from datetime import datetime, timezone
+    try:
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        return None
 
 
 class Collector:
@@ -335,6 +535,8 @@ class Collector:
             if time.monotonic() - last_cleanup > 24 * 3600:
                 try:
                     removed = self.s.db.cleanup(self.s.config.general.retention_days)
+                    if self.s.learner is not None:
+                        removed += self.s.learner.cleanup(self.s.config.general.retention_days)
                     if removed:
                         log.info("Aufbewahrung: %d alte Einträge gelöscht", removed)
                 except Exception as exc:

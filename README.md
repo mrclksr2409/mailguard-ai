@@ -301,7 +301,6 @@ host = imap.ionos.de
 username = ich@meine-domain.de
 password = ${MAILGUARD_PW_PRIVAT}
 watch_folders = INBOX
-learn_spam_folder = Spam-Lernen
 dry_run = true
 ```
 
@@ -356,6 +355,7 @@ journalctl -u mailguard -f            # Live-Log mit jeder Entscheidung
 | `mailguard test <datei.eml>` | eine Mail offline bewerten und Begründung ausgeben (`--no-llm`, `--force-llm`, `--json`) |
 | `mailguard recent [-v]` | zuletzt bewertete Mails (mit `-v` inkl. Begründungen) |
 | `mailguard stats [--days 7]` | Anzahl Ham/Verdacht/Spam/Phishing, KI-Aufrufe, Tokens, Kostenschätzung |
+| `mailguard learn status\|bootstrap\|reset` | Lernfunktion (siehe [Lernen aus Korrekturen](#lernen-aus-korrekturen)) |
 | `mailguard list allow\|block` | Allow-/Blocklist anzeigen |
 | `mailguard allow add\|remove <adresse\|domain>` | Allowlist pflegen |
 | `mailguard block add\|remove <adresse\|domain>` | Blocklist pflegen |
@@ -378,14 +378,45 @@ Benachrichtigungen enthalten nur Absender, Betreff, Score und die KI-Begründung
 
 ## Lernen aus Korrekturen
 
-- **Fehlalarm:** Verschiebst du eine Mail aus `Spam`, `Phishing` oder `Verdacht` zurück in den
-  Posteingang, wird der Absender als vertrauenswürdig gelernt (Allowlist).
-- **Spam nicht erkannt:** Verschiebst du eine Mail in den Ordner `Spam-Lernen`
-  (`learn_spam_folder`), wird die Absenderadresse geblockt und die Mail nach `Spam` verschoben.
-- Gelernte Einträge: `mailguard list allow|block`, entfernen mit `mailguard allow remove …`.
+mailguard lernt aus dem, was du ohnehin im Postfach tust – ein eigener Lernordner ist nicht nötig:
 
-Allowlist-Einträge greifen nur, wenn die Absender-Authentifizierung (SPF/DKIM/DMARC) nicht
-fehlschlägt – eine gefälschte Mail mit vertrauenswürdiger Adresse kommt also nicht durch.
+| Du … | mailguard lernt |
+|---|---|
+| holst eine Mail aus `Spam`, `Phishing` oder `Verdacht` zurück – in den Posteingang **oder einen beliebigen anderen Ordner** | **erwünscht**: Bayes-Filter lernt „Ham“, Absender-Reputation steigt |
+| löschst eine Mail im Spam-Ordner oder schiebst sie in den Papierkorb | **Spam bestätigt** |
+| ziehst eine Mail selbst in den Spam- oder Phishing-Ordner | **Spam** |
+| lässt Spam einfach im Spam-Ordner liegen (Default 14 Tage) | Spam bestätigt (gilt nicht für `Verdacht`) |
+
+Gelernt wird auf drei Arten:
+
+- **Bayes-Filter** – das bewährte Prinzip von SpamAssassin/rspamd: Er lernt, welche Wörter bei dir
+  typisch für Spam bzw. erwünschte Mails sind, und vergibt dafür Punkte. Gespeichert werden nur
+  gesalzene Hash-Werte von Wörtern, **keine lesbaren Mailinhalte**. Er wird aktiv, sobald er je
+  20 Spam- und Ham-Mails kennt (`bayes_min_messages`). Eindeutige Fälle lernt er automatisch mit
+  (`autolearn`).
+- **Absender-Reputation** – statt einer sofortigen Allowlist: Jede Korrektur verbessert bzw.
+  verschlechtert die Bewertung eines Absenders schrittweise (±2 Punkte, höchstens ±6). Unbekannte
+  Absender derselben Domain profitieren zur Hälfte (nicht bei Freemail-Domains).
+- **Allowlist** – erst nach drei zurückgeholten Mails desselben Absenders
+  (`allow_after_corrections`).
+
+Gute Reputation und Allowlist greifen nur, wenn die Absender-Authentifizierung (SPF/DKIM/DMARC)
+nicht fehlschlägt – eine gefälschte Mail mit vertrauenswürdiger Adresse kommt also nicht durch.
+Gelernt wird ausschließlich aus deinen Handlungen, nie aus Text in den Mails.
+
+```bash
+mailguard learn status                    # Lernstand und Absender-Reputation
+mailguard learn bootstrap privat          # einmalig aus Spam-Ordner und Posteingang vortrainieren
+mailguard learn bootstrap privat --ham-folder Archiv --limit 500
+mailguard learn reset bayes               # Gelerntes verwerfen (bayes | reputation | all)
+```
+
+`bootstrap` lohnt sich direkt nach der Einrichtung: Dann ist der Bayes-Filter sofort aktiv,
+statt erst nach einigen Wochen. Als Ham-Quelle möglichst einen Ordner wählen, in dem kein Spam liegt.
+
+**Umstieg von früheren Versionen:** Der Ordner `Spam-Lernen` (`learn_spam_folder`) wird nicht mehr
+gebraucht. mailguard lernt die Mails darin noch als Spam, verschiebt sie nach `Spam` und löscht den
+dann leeren Ordner (im Dry-Run wird nur gelernt). Die Option kann danach aus der Config entfernt werden.
 
 ---
 

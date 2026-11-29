@@ -141,6 +141,11 @@ def cmd_check_config(args) -> int:
                  "eigenen Resolver oder DQS-Key verwenden")
         elif answer:
             ok("Spamhaus-Testabfrage erfolgreich")
+    for mb in cfg.mailboxes:
+        if mb.learn_spam_folder:
+            warn(f"Postfach {mb.name}: learn_spam_folder wird nicht mehr benötigt – mailguard lernt jetzt "
+                 f"aus deinen Verschiebungen. Der Ordner '{mb.learn_spam_folder}' wird abgearbeitet und "
+                 "gelöscht; die Option kann aus der Config entfernt werden.")
     if not cfg.checks.trusted_authserv_id:
         warn("trusted_authserv_id nicht gesetzt – Authentication-Results des Providers werden ignoriert")
 
@@ -458,6 +463,91 @@ def cmd_test_llm(args) -> int:
     return 0
 
 
+def cmd_learn(args) -> int:
+    cfg = _load(args, check_secrets=args.action == "bootstrap")
+    from mailguard.db import open_database
+    from mailguard.learning import Learner
+    db = open_database(cfg.general.database)
+    learner = Learner(db, cfg.learning)
+
+    if args.action == "status":
+        nspam, nham = learner.counts()
+        need = cfg.learning.bayes_min_messages
+        active = nspam >= need and nham >= need
+        print(C(BOLD, "Lernstand"))
+        print(f"  Bayes-Filter: {nspam} Spam / {nham} Ham gelernt – "
+              + ("aktiv" if active else f"aktiv ab je {need} (noch nicht aktiv)"))
+        with db._lock:
+            open_items = db.conn.execute("SELECT COUNT(*) FROM learn_items WHERE state='open' "
+                                         "AND folder != ''").fetchone()[0]
+            corrections = db.conn.execute("SELECT COUNT(*) FROM learn_items WHERE state='ham'").fetchone()[0]
+        print(f"  Beobachtete einsortierte Mails: {open_items}, Korrekturen bisher: {corrections}")
+        print(f"  Allowlist automatisch ab {cfg.learning.allow_after_corrections} Korrekturen "
+              f"desselben Absenders" if cfg.learning.allow_after_corrections else "  Keine automatische Allowlist")
+        rows = learner.top_reputation(args.limit)
+        if rows:
+            print(C(BOLD, "Absender-Reputation") + " (negativ = vertrauenswürdig, positiv = Spam)")
+            for sender, score, ham, spam, updated in rows:
+                print(f"  {sender:<40} {score:+5.1f}   {ham}× erwünscht, {spam}× Spam   {updated[:10]}")
+        return 0
+
+    if args.action == "reset":
+        what = args.what
+        learner.reset(bayes=what in ("all", "bayes"), reputation=what in ("all", "reputation"))
+        print(f"Gelerntes zurückgesetzt: {what}")
+        return 0
+
+    # bootstrap: pre-train the Bayes filter from existing folders
+    try:
+        mb = cfg.mailbox(args.mailbox)
+    except KeyError:
+        print(f"Postfach '{args.mailbox}' nicht in der Config", file=sys.stderr)
+        return 2
+    from mailguard.actions import FolderCache
+    from mailguard.collector import connect
+    from mailguard.learning import tokenize
+    from mailguard.message import parse_message
+    client = connect(mb)
+    folders = FolderCache()
+    plan = [(args.spam_folder or mb.spam_folder, "spam"), (args.ham_folder or mb.watch_folders[0], "ham")]
+    try:
+        for name, label in plan:
+            real = folders.resolve(client, name)
+            if real is None:
+                print(f"  Ordner '{name}' nicht gefunden – übersprungen")
+                continue
+            client.select_folder(real, readonly=True)
+            uids = sorted(client.search(["ALL"]))[-args.limit:]
+            learned = skipped = 0
+            for i in range(0, len(uids), 20):
+                data = client.fetch(uids[i:i + 20], [b"BODY.PEEK[]"])
+                for uid, entry in data.items():
+                    raw = entry.get(b"BODY[]")
+                    if not raw:
+                        continue
+                    msg = parse_message(raw)
+                    if msg.message_id and learner.item(mb.name, msg.message_id):
+                        skipped += 1
+                        continue
+                    hashes = learner.hash_tokens(tokenize(msg))
+                    learner.train(hashes, label)
+                    learner.remember(mb.name, msg.message_id, msg.from_addr, label, "", hashes, label)
+                    item = learner.item(mb.name, msg.message_id)
+                    if item:
+                        learner._resolve(item, "bootstrap", label)
+                    learned += 1
+            print(f"  {real}: {learned} Mail(s) als {label.upper()} gelernt"
+                  + (f", {skipped} bereits bekannt" if skipped else ""))
+    finally:
+        client.logout()
+    nspam, nham = learner.counts()
+    print(f"Bayes-Filter jetzt: {nspam} Spam / {nham} Ham")
+    if args.ham_folder is None:
+        print("Hinweis: Als Ham wurde der Posteingang genutzt – liegt dort noch Spam, besser einen "
+              "sauberen Ordner angeben (--ham-folder).")
+    return 0
+
+
 def cmd_config(args) -> int:
     from mailguard.configui import run_ui
     return run_ui(args.config, args.env_file)
@@ -531,6 +621,19 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("update", help="auf neue Version aktualisieren (root)")
     s.add_argument("ref", nargs="?", help="Branch oder Tag, z. B. v0.2.0")
     s.set_defaults(func=cmd_update)
+
+    s = sub.add_parser("learn", help="Lernfunktion: Status, Vortrainieren, Zurücksetzen")
+    lsub = s.add_subparsers(dest="action", required=True, metavar="<aktion>")
+    ls = lsub.add_parser("status", help="Lernstand und Absender-Reputation anzeigen")
+    ls.add_argument("--limit", type=int, default=20)
+    lb = lsub.add_parser("bootstrap", help="Bayes-Filter einmalig aus vorhandenen Ordnern trainieren")
+    lb.add_argument("mailbox")
+    lb.add_argument("--spam-folder", help="Ordner mit Spam (Default: spam_folder des Postfachs)")
+    lb.add_argument("--ham-folder", help="Ordner mit erwünschten Mails (Default: erster überwachter Ordner)")
+    lb.add_argument("--limit", type=int, default=300, help="höchstens so viele (neueste) Mails je Ordner")
+    lr = lsub.add_parser("reset", help="Gelerntes löschen")
+    lr.add_argument("what", choices=["all", "bayes", "reputation"])
+    s.set_defaults(func=cmd_learn)
 
     s = sub.add_parser("test-llm", help="Testanfrage an die KI senden und Dauer messen")
     s.add_argument("file", nargs="?", help="optionale .eml-Datei (sonst Beispiel-Phishing)")

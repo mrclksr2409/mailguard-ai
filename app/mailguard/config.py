@@ -22,7 +22,7 @@ LLM_PROVIDERS = ("ionos", "openai", "anthropic", "openai_compatible", "ollama", 
 NOTIFY_TYPES = ("webhook", "email", "ntfy", "gotify")
 CHECK_NAMES = (
     "authres", "spf", "dkim", "dmarc", "arc", "headers", "lookalike",
-    "dnsbl", "urls", "attachments", "lists",
+    "dnsbl", "urls", "attachments", "reputation", "bayes", "lists",
 )
 
 
@@ -97,6 +97,22 @@ class ChecksConfig:
 
 
 @dataclass
+class LearningConfig:
+    # train the Bayes filter from very clear cases (stage-1 score without Bayes)
+    autolearn: bool = True
+    autolearn_ham_below: float = -2.0
+    autolearn_spam_from: float = 12.0
+    # put a sender on the allowlist after this many rescued mails (0 = never)
+    allow_after_corrections: int = 3
+    # Bayes only scores once it has seen this many spam AND ham mails
+    bayes_min_messages: int = 20
+    # mail left in a target folder this long counts as confirmed
+    confirm_after_days: int = 14
+    # how often (seconds) target folders are checked for moved/deleted mails
+    check_interval: int = 600
+
+
+@dataclass
 class MailboxConfig:
     name: str
     host: str = ""
@@ -109,7 +125,8 @@ class MailboxConfig:
     spam_folder: str = "Spam"
     phishing_folder: str = "Phishing"
     suspect_folder: str = "Verdacht"
-    learn_spam_folder: str = ""
+    learn_spam_folder: str = ""  # deprecated: drained and removed automatically
+    learn: bool = True
     move_suspect: bool = True
     set_flags: bool = True
     subject_prefix: str = ""
@@ -144,6 +161,7 @@ class Config:
     checks: ChecksConfig
     mailboxes: list[MailboxConfig]
     notify: NotifyConfig
+    learning: LearningConfig = field(default_factory=LearningConfig)
     path: str = ""
 
     def mailbox(self, name: str) -> MailboxConfig:
@@ -256,6 +274,7 @@ _KNOWN_KEYS = {
     "llm": set(LLMConfig.__dataclass_fields__),
     "checks": (set(ChecksConfig.__dataclass_fields__) - {"enabled"}) | set(CHECK_NAMES),
     "notify": set(NotifyConfig.__dataclass_fields__),
+    "learning": set(LearningConfig.__dataclass_fields__),
     "mailbox": set(MailboxConfig.__dataclass_fields__) - {"name"},
 }
 
@@ -415,6 +434,7 @@ def load_config(path: str = DEFAULT_CONFIG_PATH, *, check_secrets: bool = True) 
             phishing_folder=m.str("phishing_folder", "Phishing"),
             suspect_folder=m.str("suspect_folder", "Verdacht"),
             learn_spam_folder=m.str("learn_spam_folder", ""),
+            learn=m.bool("learn", True),
             move_suspect=m.bool("move_suspect", True),
             set_flags=m.bool("set_flags", True),
             subject_prefix=m.str("subject_prefix", ""),
@@ -470,9 +490,22 @@ def load_config(path: str = DEFAULT_CONFIG_PATH, *, check_secrets: bool = True) 
             if cat not in ("phishing", "spam", "suspect"):
                 problems.append(f"[notify] notify_on: '{cat}' unbekannt (phishing, spam, suspect)")
 
+    le = _Reader(cp, "learning", problems, unresolved)
+    learning = LearningConfig(
+        autolearn=le.bool("autolearn", True),
+        autolearn_ham_below=le.float("autolearn_ham_below", -2.0),
+        autolearn_spam_from=le.float("autolearn_spam_from", 12.0),
+        allow_after_corrections=le.int("allow_after_corrections", 3, minimum=0),
+        bayes_min_messages=le.int("bayes_min_messages", 20, minimum=1),
+        confirm_after_days=le.int("confirm_after_days", 14, minimum=1),
+        check_interval=le.int("check_interval", 600, minimum=60),
+    )
+    if learning.autolearn_ham_below >= learning.autolearn_spam_from:
+        problems.append("[learning] autolearn_ham_below muss kleiner als autolearn_spam_from sein")
+
     if problems:
         raise ConfigError(problems)
-    return Config(general, scoring, llm, checks, mailboxes, notify, path=path)
+    return Config(general, scoring, llm, checks, mailboxes, notify, learning, path=path)
 
 
 def missing_example_keys(config_path: str, example_path: str) -> list[str]:
