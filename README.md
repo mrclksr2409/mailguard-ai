@@ -14,16 +14,10 @@ Eine feste Version installieren (empfohlen, sobald es Releases gibt):
 MG_REF=v0.1.0 bash -c "$(curl -fsSL https://raw.githubusercontent.com/mrclksr2409/mailguard-ai/v0.1.0/create-lxc.sh)"
 ```
 
-> **Branch `local-llm` – Prototyp mit lokalem KI-Modell.** Dieser Branch installiert zusätzlich
-> [Ollama](https://ollama.com) und das Modell **Qwen3.5 4B** im Container. Die KI-Analyse läuft dann
-> komplett lokal auf der CPU – ohne Grafikkarte, ohne API-Key, ohne dass Mailinhalte den Container
-> verlassen. Installation:
->
-> ```bash
-> bash -c "$(curl -fsSL https://raw.githubusercontent.com/mrclksr2409/mailguard-ai/local-llm/create-lxc.sh)"
-> ```
->
-> Details: [Lokales KI-Modell](#lokales-ki-modell-branch-local-llm).
+> **Neu: lokales KI-Modell.** Der Installer bietet an, zusätzlich [Ollama](https://ollama.com) und
+> das Modell **Qwen3.5 4B** im Container einzurichten. Die KI-Analyse läuft dann komplett lokal auf
+> der CPU – ohne Grafikkarte, ohne API-Key, ohne dass Mailinhalte den Container verlassen.
+> Details: [Lokales KI-Modell](#lokales-ki-modell).
 
 > **Status: Version 0.1 – frühe Testphase.** Neue Postfächer laufen standardmäßig im **Dry-Run**:
 > Es wird nur bewertet und geloggt, nichts verschoben. Erst wenn die Ergebnisse passen,
@@ -176,13 +170,13 @@ systemd-Unit und den Befehl `mailguard` an. Vorhandene Konfiguration und Datenba
 
 ---
 
-## Lokales KI-Modell (Branch `local-llm`)
+## Lokales KI-Modell
 
 Statt eines Cloud-Anbieters kann mailguard ein kleines Sprachmodell lokal über
 [Ollama](https://ollama.com) nutzen. Eine Grafikkarte ist nicht nötig: Die KI bewertet nur Mails in
 der Grauzone, da darf eine Antwort auch 20–60 Sekunden dauern.
 
-**Installation mit dem Einzeiler dieses Branches:** Das Menü fragt, ob das lokale Modell
+**Bei der Installation mit dem Einzeiler:** Das Menü fragt, ob das lokale Modell
 mitinstalliert werden soll (Standard: ja). Dann werden die Container-Ressourcen automatisch
 erhöht und Ollama samt Modell eingerichtet.
 
@@ -195,7 +189,7 @@ erhöht und Ollama samt Modell eingerichtet.
 Ohne Rückfragen: `MG_NONINTERACTIVE=1`, anderes Modell mit `MG_LLM_MODEL=gemma4:e4b`, ohne lokales
 Modell mit `MG_LOCAL_LLM=0`.
 
-**Nachträglich in einem bestehenden Container** (vorher `mailguard update local-llm`):
+**Nachträglich in einem bestehenden Container** (vorher `mailguard update`):
 
 ```bash
 bash /opt/mailguard/scripts/install-ollama.sh            # Standard: qwen3.5:4b

@@ -9,12 +9,12 @@
 #   MG_CTID MG_HOSTNAME MG_STORAGE MG_TEMPLATE_STORAGE MG_TEMPLATE MG_DISK MG_RAM MG_SWAP
 #   MG_CORES MG_BRIDGE MG_IP (dhcp | CIDR) MG_GW MG_VLAN MG_DNS MG_PASSWORD MG_SSH_KEY
 #   MG_CLEANUP_ON_FAIL=1 remove a half-created container without asking
-#   MG_LOCAL_LLM=1       also install Ollama + a local model (default on this branch)
+#   MG_LOCAL_LLM=1       also install Ollama + a local model (asked interactively, default yes)
 #   MG_LLM_MODEL         local model (default qwen3.5:4b)
 set -Eeuo pipefail
 
 MG_REPO="${MG_REPO:-https://github.com/mrclksr2409/mailguard-ai}"
-MG_REF="${MG_REF:-local-llm}"
+MG_REF="${MG_REF:-main}"
 LOCAL_LLM="${MG_LOCAL_LLM:-1}"
 LLM_MODEL="${MG_LLM_MODEL:-qwen3.5:4b}"
 NONINTERACTIVE="${MG_NONINTERACTIVE:-0}"
