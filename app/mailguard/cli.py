@@ -240,6 +240,17 @@ def cmd_check_config(args) -> int:
                 fail(f"Benachrichtigung ({cfg.notify.type}): {exc}")
                 problems += 1
 
+    if cfg.relay.enabled or cfg.domains:
+        import shutil
+        state = "aktiv" if cfg.relay.enabled else "aus"
+        ok(f"Relay-Modus {state}: {cfg.relay.hostname or '–'}, Domains: "
+           + ", ".join(f"{d.name} ({d.delivery}{', Dry-Run' if d.dry_run else ''})" for d in cfg.domains))
+        if cfg.relay.enabled and not shutil.which("postconf"):
+            fail("Postfix fehlt – mailguard relay setup ausführen")
+            problems += 1
+        elif cfg.relay.enabled:
+            print("      Weitere Prüfungen: mailguard relay check-dns · mailguard relay test-delivery <domain>")
+
     print()
     if problems:
         print(C(RED, f"{problems} Problem(e) gefunden."))
@@ -725,6 +736,261 @@ def cmd_web_setup(args) -> int:
     return 0
 
 
+# -- relay (MX) --------------------------------------------------------------------
+
+def _finding(f) -> None:
+    if f.ok is True:
+        ok(f.text)
+    elif f.ok is False:
+        fail(f.text)
+    else:
+        warn(f.text)
+
+
+def cmd_relay(args) -> int:
+    action = args.action
+    if action == "run":
+        return _relay_run(args)
+    if action in ("apply", "setup", "cert") and os.geteuid() != 0:
+        print(f"mailguard relay {action} muss als root ausgeführt werden", file=sys.stderr)
+        return 1
+    if action == "setup":
+        return _relay_setup(args)
+    if action == "cert":
+        return _relay_cert(args)
+    # missing secrets of unrelated mailboxes must not stop the relay configuration
+    cfg = _load(args, check_secrets=False)
+    if action == "apply":
+        return _relay_apply(cfg, quiet=args.quiet)
+    if action == "status":
+        return _relay_status(cfg)
+    if action == "check-dns":
+        from mailguard.relay.diagnose import check_dns, public_ip
+        domains = [args.domain] if args.domain else [d.name for d in cfg.domains]
+        if not domains:
+            warn("Keine Domain konfiguriert ([domain:...])")
+            return 1
+        ip = public_ip()
+        problems = 0
+        for name in domains:
+            print(C(BOLD, name))
+            for f in check_dns(cfg, name, ip):
+                _finding(f)
+                problems += f.ok is False
+        return 1 if problems else 0
+    if action == "test-delivery":
+        from mailguard.relay.diagnose import test_delivery
+        dom = cfg.domain(args.domain)
+        if dom is None:
+            fail(f"Domain {args.domain} ist nicht konfiguriert")
+            return 1
+        findings = test_delivery(cfg, dom)
+        for f in findings:
+            _finding(f)
+        return 1 if any(f.ok is False for f in findings) else 0
+    if action == "report":
+        from mailguard.db import open_database
+        from mailguard.relay.report import run_reports
+        db = open_database(cfg.general.database)
+        n = run_reports(db, cfg, force=True)
+        print(f"{n} Bericht(e) versendet" if n else "Keine neuen Mails in der Quarantäne – kein Bericht nötig")
+        return 0
+    return 1
+
+
+def _relay_run(args) -> int:
+    # an unrelated mailbox without password must not take the MX down (IMAP delivery reports it per mail)
+    cfg = _load(args, check_secrets=False)
+    setup_logging(cfg.general.log_level, cfg.general.log_format, cfg.general.log_file,
+                  journald=bool(os.environ.get("JOURNAL_STREAM")))
+    log = logging.getLogger("mailguard.relay")
+    from mailguard.relay.service import RelayService
+
+    def reload_config():
+        load_env_file(args.env_file, override=True)
+        try:
+            return load_config(args.config, check_secrets=False)
+        except ConfigError as exc:
+            for p in exc.problems:
+                log.error("Konfiguration: %s", p)
+            return None
+
+    svc = RelayService(cfg, _services, reload_config, [args.config, args.env_file])
+
+    def handle_signal(signum, _frame):
+        log.info("Signal %s empfangen – beende", signal.Signals(signum).name)
+        svc.stop_event.set()
+
+    signal.signal(signal.SIGTERM, handle_signal)
+    signal.signal(signal.SIGINT, handle_signal)
+    log.info("mailguard-ai %s – Relay-Dienst startet", __version__)
+    try:
+        return svc.run_forever()
+    finally:
+        svc.stop()
+
+
+def _relay_apply(cfg, quiet: bool = False) -> int:
+    import shutil
+    from mailguard.relay import postfix
+    if not shutil.which("postconf"):
+        if cfg.relay.enabled:
+            fail("Postfix ist nicht installiert – zuerst: mailguard relay setup")
+            return 1
+        return 0
+    try:
+        changes = postfix.apply(cfg)
+    except Exception as exc:
+        fail(f"Postfix-Konfiguration fehlgeschlagen: {exc}")
+        return 1
+    if not quiet:
+        if changes:
+            for c in changes:
+                ok(c)
+            ok("Postfix neu geladen")
+        else:
+            ok("Postfix-Konfiguration ist aktuell")
+    return 0
+
+
+def _relay_status(cfg) -> int:
+    from mailguard.db import open_database
+    from mailguard.relay import postfix
+    print(C(BOLD, "Relay-Modus (MX)"))
+    print(f"  aktiv: {'ja' if cfg.relay.enabled else 'nein'} · Hostname: {cfg.relay.hostname or '–'} · "
+          f"Port {cfg.relay.port}")
+    for unit in ("postfix", "mailguard-relay"):
+        state = subprocess.run(["systemctl", "is-active", unit], capture_output=True, text=True).stdout.strip()
+        (ok if state == "active" else warn)(f"{unit}: {state or 'unbekannt'}")
+    for d in cfg.domains:
+        target = d.deliver_to if d.delivery == "smtp" else "IMAP: " + ", ".join(
+            sorted(set(d.mailbox_map.values()) | ({d.catchall_mailbox} if d.catchall_mailbox else set())))
+        print(f"  {d.name}: {'aktiv' if d.enabled else 'aus'}{', Dry-Run' if d.dry_run else ''} → {target} "
+              f"(Verdacht: {d.on_suspect}, Spam: {d.on_spam}, Phishing: {d.on_phishing})")
+    q = postfix.queue_summary()
+    if q["error"]:
+        warn(f"Warteschlange: {q['error']}")
+    else:
+        print(f"  Warteschlange: {q['total']} Mail(s), davon {len(q['deferred'])} verzögert")
+        for it in q["deferred"][:10]:
+            print(f"    {it['id']} an {it['to']}: {it['reason'][:120]}")
+    counts = open_database(cfg.general.database).quarantine_counts()
+    print(f"  Quarantäne: {counts.get('held', 0)} zurückgehalten, {counts.get('released', 0)} freigegeben")
+    return 0
+
+
+def _install_units(names: list[str]) -> None:
+    import shutil
+    for name in names:
+        src = Path(MAILGUARD_HOME) / "systemd" / name
+        shutil.copyfile(src, f"/etc/systemd/system/{name}")
+    subprocess.call(["systemctl", "daemon-reload"])
+
+
+def _relay_setup(args) -> int:
+    import shutil
+    print(C(BOLD, "mailguard – Relay-Modus einrichten"))
+    if not shutil.which("postconf"):
+        print("  Postfix installieren…")
+        env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+        subprocess.run(["sh", "-c", "echo 'postfix postfix/main_mailer_type select No configuration' | "
+                                    "debconf-set-selections"], check=False)
+        r = subprocess.run(["apt-get", "install", "-y", "-q", "--no-install-recommends", "postfix",
+                            "libsasl2-modules", "ssl-cert", "ca-certificates"], env=env)
+        if r.returncode != 0:
+            fail("Installation von Postfix fehlgeschlagen")
+            return 1
+    ok("Postfix installiert")
+    _install_units(["mailguard-relay.service", "mailguard-relay-apply.service", "mailguard-relay-apply.path"])
+    subprocess.call(["systemctl", "enable", "--now", "mailguard-relay-apply.path"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ok("systemd-Units installiert (Konfigurationsänderungen werden automatisch an Postfix übergeben)")
+    # postqueue (queue display in the dashboard) needs the postdrop group
+    subprocess.call(["usermod", "-a", "-G", "postdrop", "mailguard"], stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL)
+    subprocess.call(["systemctl", "try-restart", "mailguard-web"], stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL)
+    cfg = _load(args, check_secrets=False)
+    if _relay_apply(cfg) != 0:
+        return 1
+    subprocess.call(["systemctl", "enable", "mailguard-relay"], stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL)
+    subprocess.call(["systemctl", "restart", "mailguard-relay"])
+    ok("Dienst mailguard-relay gestartet")
+    if not cfg.relay.enabled:
+        warn("Noch nicht aktiv: im Dashboard unter „Relay“ hostname und eine Domain eintragen und "
+             "Relay aktivieren (oder [relay] enabled = true)")
+    else:
+        print("  Nächste Schritte: mailguard relay check-dns · mailguard relay test-delivery <domain>")
+    return 0
+
+
+def _relay_cert(args) -> int:
+    import shutil
+    cfg = _load(args, check_secrets=False)
+    host = cfg.relay.hostname
+    if not host:
+        fail("[relay] hostname fehlt")
+        return 1
+    if not shutil.which("certbot"):
+        r = subprocess.run(["apt-get", "install", "-y", "-q", "certbot"],
+                           env=dict(os.environ, DEBIAN_FRONTEND="noninteractive"))
+        if r.returncode != 0:
+            fail("certbot konnte nicht installiert werden")
+            return 1
+    print(f"  Zertifikat für {host} anfordern (Port 80 muss von außen auf den Container zeigen)…")
+    cmd = ["certbot", "certonly", "--standalone", "--non-interactive", "--agree-tos", "-d", host,
+           "--deploy-hook", "postfix reload"]
+    cmd += ["-m", args.email] if args.email else ["--register-unsafely-without-email"]
+    if subprocess.run(cmd).returncode != 0:
+        fail("Zertifikat konnte nicht ausgestellt werden")
+        return 1
+    ok("Zertifikat ausgestellt – wird automatisch erneuert")
+    return _relay_apply(cfg)
+
+
+def cmd_quarantine(args) -> int:
+    cfg = _load(args, check_secrets=False)
+    from mailguard.db import open_database
+    from mailguard.learning import Learner
+    from mailguard.relay.quarantine import Quarantine
+    db = open_database(cfg.general.database)
+    q = Quarantine(db, cfg.general.database, cfg.relay.reinject_port, Learner(db, cfg.learning))
+    if args.action == "list":
+        rows = db.quarantine_list(state=None if args.all else "held", limit=args.limit)
+        if not rows:
+            print("Quarantäne ist leer")
+        for r in rows:
+            rcpts = ", ".join(json.loads(r["recipients"]))
+            print(f"#{r['id']:<5} {r['created_at'][:16].replace('T', ' ')}  {r['state']:<8} "
+                  f"{VERDICT_LABELS.get(r['verdict'], r['verdict']):<9} {r['score']:>5g}  "
+                  f"{(r['from_addr'] or r['envelope_from'] or '?')[:35]:<35} → {rcpts[:40]}  {(r['subject'] or '')[:50]}")
+        return 0
+    row = db.quarantine_get(args.id)
+    if row is None:
+        fail(f"#{args.id} gibt es nicht")
+        return 1
+    if args.action == "show":
+        print(f"#{row['id']} {row['state']} – {VERDICT_LABELS.get(row['verdict'])} (Score {row['score']:g})")
+        print(f"Client-IP: {row['client_ip']} · Envelope-From: {row['envelope_from']}")
+        for reason in json.loads(row["reasons"]):
+            print(f"  - {reason}")
+        if row["state"] == "held":
+            raw = q.raw(row)
+            print("\n" + raw.split(b"\r\n\r\n", 1)[0].decode("utf-8", "replace"))
+        return 0
+    try:
+        if args.action == "release":
+            ok(f"#{args.id} freigegeben: {q.release(args.id)}")
+        elif args.action == "delete":
+            q.delete(args.id)
+            ok(f"#{args.id} gelöscht")
+    except Exception as exc:
+        fail(str(exc))
+        return 1
+    return 0
+
+
 def cmd_config(args) -> int:
     from mailguard.configui import run_ui
     return run_ui(args.config, args.env_file)
@@ -837,6 +1103,33 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-password", action="store_true", help="nicht nach einem Passwort fragen")
     s.set_defaults(func=cmd_web_setup)
 
+    s = sub.add_parser("relay", help="Relay-Modus (MX): einrichten, Status, Diagnose")
+    rsub = s.add_subparsers(dest="action", required=True, metavar="<aktion>")
+    rsub.add_parser("run", help="Relay-Dienst starten (wird von systemd genutzt)")
+    rsub.add_parser("setup", help="Postfix und Dienste installieren (root)")
+    ra = rsub.add_parser("apply", help="Postfix-Konfiguration aus config.ini erzeugen (root)")
+    ra.add_argument("-q", "--quiet", action="store_true")
+    rc = rsub.add_parser("cert", help="Let's-Encrypt-Zertifikat für hostname holen (root, Port 80)")
+    rc.add_argument("--email", help="Kontaktadresse für Let's Encrypt (optional)")
+    rsub.add_parser("status", help="Dienste, Domains, Warteschlange, Quarantäne")
+    rd = rsub.add_parser("check-dns", help="MX/A/PTR-Einträge prüfen")
+    rd.add_argument("domain", nargs="?")
+    rt = rsub.add_parser("test-delivery", help="Zustellziel einer Domain testen")
+    rt.add_argument("domain")
+    rsub.add_parser("report", help="Quarantänebericht jetzt versenden")
+    s.set_defaults(func=cmd_relay)
+
+    s = sub.add_parser("quarantine", help="Quarantäne des Relay-Modus")
+    qsub = s.add_subparsers(dest="action", required=True, metavar="<aktion>")
+    ql = qsub.add_parser("list", help="zurückgehaltene Mails anzeigen")
+    ql.add_argument("--all", action="store_true", help="auch freigegebene/gelöschte")
+    ql.add_argument("--limit", type=int, default=50)
+    for name, text in (("show", "Details und Header"), ("release", "freigeben und zustellen"),
+                       ("delete", "löschen (als Spam bestätigt)")):
+        qp = qsub.add_parser(name, help=text)
+        qp.add_argument("id", type=int)
+    s.set_defaults(func=cmd_quarantine)
+
     sub.add_parser("version", help="Version anzeigen").set_defaults(func=cmd_version)
     return p
 
@@ -847,6 +1140,8 @@ SERVICE_USER = "mailguard"
 def _drop_privileges(args) -> None:
     """When called as root, run as the service user so DB/log files keep the right owner."""
     if os.geteuid() != 0 or args.command in ("update", "version", "config", "local-llm", "web-setup"):
+        return
+    if args.command == "relay" and args.action in ("apply", "setup", "cert"):
         return
     import pwd
     try:

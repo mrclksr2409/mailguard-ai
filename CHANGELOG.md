@@ -2,6 +2,13 @@
 
 ## Unveröffentlicht
 
+- **Relay-Modus (MX):** mailguard nimmt Mails für ganze Domains direkt aus dem Internet an (Postfix auf Port 25, mailguard als Milter) und bewertet sie noch während der SMTP-Sitzung. Zustellung per IMAP direkt ins Postfach (keine SPF/DMARC-Probleme bei externen Anbietern) oder per SMTP an einen Mailserver. Pro Domain einstellbar: markieren, Quarantäne oder schon beim Absender ablehnen; Dry-Run. KI mit Zeitbudget (`smtp_time_budget`), danach entscheidet Stufe 1. Neue Abschnitte `[relay]` und `[domain:<name>]`
+- Quarantäne mit Freigabe/Löschen im Dashboard und per CLI (`mailguard quarantine …`), automatische Löschung nach `quarantine_days`; Freigeben lernt den Absender als erwünscht
+- Quarantänebericht per E-Mail (`report_schedule`, `report_to`), optional mit Freigabe-Links ins Dashboard
+- Dashboard: neue Seiten „Relay“ (Status, Warteschlange, Domains, DNS- und Zustelltest) und „Quarantäne“
+- Befehle `mailguard relay setup|apply|cert|status|check-dns|test-delivery|report`; Postfix-Konfiguration wird bei jeder Änderung der config.ini automatisch übernommen (`mailguard-relay-apply.path`)
+- Installer: Relay-Modus optional mitinstallieren (`MG_RELAY=1`)
+- Vom Relay bewertete Mails tragen einen signierten Header `X-Mailguard-Verdict`; der IMAP-Filter prüft sie nicht doppelt. Gefälschte `X-Mailguard-*`-Header werden bei der Annahme entfernt
 - Web-Dashboard auf Port 8080 (Dienst `mailguard-web`, Login mit Passwort): Übersicht, Entscheidungen, Lernstand, Reputation, Allow-/Blocklisten, Postfächer und alle Einstellungen bearbeiten, config.ini-Editor, Log. Befehle `mailguard web-setup` und `mailguard web-password`
 - Der Filterdienst lädt geänderte `config.ini`/`mailguard.env` automatisch neu (kein Neustart nötig)
 - `update.sh` läuft aus einer Kopie, damit das Ersetzen des Skripts während des Updates nichts stört

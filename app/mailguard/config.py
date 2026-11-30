@@ -20,6 +20,15 @@ _ENV_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 LLM_PROVIDERS = ("ionos", "openai", "anthropic", "openai_compatible", "ollama", "none")
 NOTIFY_TYPES = ("webhook", "email", "ntfy", "gotify")
+RELAY_DELIVERY = ("smtp", "imap")
+RELAY_RECIPIENTS = ("verify", "list", "catchall")
+RELAY_TLS = ("none", "may", "encrypt")
+RELAY_ACTIONS = {
+    "on_suspect": ("tag", "quarantine"),
+    "on_spam": ("tag", "quarantine", "reject"),
+    "on_phishing": ("tag", "quarantine", "reject"),
+}
+WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 CHECK_NAMES = (
     "authres", "spf", "dkim", "dmarc", "arc", "headers", "lookalike",
     "dnsbl", "urls", "attachments", "reputation", "bayes", "lists",
@@ -146,6 +155,93 @@ class MailboxConfig:
 
 
 @dataclass
+class RelayConfig:
+    enabled: bool = False
+    hostname: str = ""            # public name of the MX, e.g. mx.example.com
+    listen: str = "all"           # Postfix inet_interfaces
+    port: int = 25
+    milter_port: int = 10030      # 127.0.0.1, mailguard milter
+    lmtp_port: int = 10024        # 127.0.0.1, mailguard IMAP delivery
+    reinject_port: int = 10025    # 127.0.0.1, Postfix without filter (release, reports)
+    max_message_size_mb: int = 50
+    smtp_time_budget: int = 60    # seconds the LLM may take during the SMTP dialogue
+    on_failure: str = "tempfail"  # mailguard not reachable: tempfail | accept
+    postscreen: bool = True
+    tls_cert_file: str = ""       # empty: Let's Encrypt for hostname if present, else snakeoil
+    tls_key_file: str = ""
+    quarantine_days: int = 30
+    report_schedule: str = "daily 08:00"  # off | daily HH:MM | weekly <mon..sun> HH:MM
+    report_to: list[str] = field(default_factory=lambda: ["recipients"])
+    report_from: str = ""
+    web_url: str = ""             # base URL of the dashboard for release links
+
+
+@dataclass
+class DomainConfig:
+    name: str
+    enabled: bool = True
+    delivery: str = "smtp"        # smtp | imap
+    deliver_to: str = ""          # host[:port] for smtp
+    deliver_tls: str = "may"
+    deliver_username: str = ""
+    deliver_password: str = ""
+    recipients: str = "verify"    # smtp: verify | list | catchall
+    recipient_list: list[str] = field(default_factory=list)
+    mailbox_map: dict[str, str] = field(default_factory=dict)  # imap: address -> mailbox
+    catchall_mailbox: str = ""
+    on_suspect: str = "tag"
+    on_spam: str = "quarantine"
+    on_phishing: str = "quarantine"
+    dry_run: bool = True
+
+    @property
+    def deliver_host(self) -> str:
+        return split_host_port(self.deliver_to, 25)[0]
+
+    @property
+    def deliver_port(self) -> int:
+        return split_host_port(self.deliver_to, 25)[1]
+
+    def mailbox_for(self, address: str) -> str | None:
+        address = address.lower()
+        return self.mailbox_map.get(address) or self.catchall_mailbox or None
+
+
+def split_host_port(value: str, default_port: int) -> tuple[str, int]:
+    value = (value or "").strip()
+    if value.startswith("["):
+        host, _, rest = value[1:].partition("]")
+        port = rest.lstrip(":")
+    elif value.count(":") == 1:
+        host, _, port = value.partition(":")
+    else:
+        host, port = value, ""
+    try:
+        return host.strip(), int(port) if port else default_port
+    except ValueError:
+        return host.strip(), -1
+
+
+def parse_schedule(value: str) -> tuple[str, int | None, int, int] | None:
+    """'daily 08:00' -> ('daily', None, 8, 0); 'weekly mon 07:30' -> ('weekly', 0, 7, 30);
+    'off' -> ('off', None, 0, 0). None if invalid."""
+    parts = (value or "off").lower().split()
+    if parts == ["off"] or not parts:
+        return ("off", None, 0, 0)
+    day = None
+    if parts[0] == "weekly" and len(parts) == 3 and parts[1] in WEEKDAYS:
+        day, clock = WEEKDAYS.index(parts[1]), parts[2]
+    elif parts[0] == "daily" and len(parts) == 2:
+        clock = parts[1]
+    else:
+        return None
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", clock)
+    if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
+        return None
+    return (parts[0], day, int(m.group(1)), int(m.group(2)))
+
+
+@dataclass
 class NotifyConfig:
     enabled: bool = False
     type: str = "webhook"
@@ -171,7 +267,16 @@ class Config:
     notify: NotifyConfig
     learning: LearningConfig = field(default_factory=LearningConfig)
     web: WebConfig = field(default_factory=WebConfig)
+    relay: RelayConfig = field(default_factory=RelayConfig)
+    domains: list[DomainConfig] = field(default_factory=list)
     path: str = ""
+
+    def domain(self, name: str) -> DomainConfig | None:
+        name = name.lower().rstrip(".")
+        for d in self.domains:
+            if d.name == name:
+                return d
+        return None
 
     def mailbox(self, name: str) -> MailboxConfig:
         for mb in self.mailboxes:
@@ -289,6 +394,8 @@ _KNOWN_KEYS = {
     "learning": set(LearningConfig.__dataclass_fields__),
     "web": set(WebConfig.__dataclass_fields__),
     "mailbox": set(MailboxConfig.__dataclass_fields__) - {"name"},
+    "relay": set(RelayConfig.__dataclass_fields__),
+    "domain": set(DomainConfig.__dataclass_fields__) - {"name"},
 }
 
 
@@ -319,7 +426,7 @@ def load_config(path: str = DEFAULT_CONFIG_PATH, *, check_secrets: bool = True) 
         raise ConfigError([f"Konfigurationsdatei fehlerhaft: {exc}"])
 
     for section in cp.sections():
-        kind = "mailbox" if section.startswith("mailbox:") else section
+        kind = section.split(":", 1)[0] if section.startswith(("mailbox:", "domain:")) else section
         if kind == "weights":
             continue
         known = _KNOWN_KEYS.get(kind)
@@ -524,9 +631,136 @@ def load_config(path: str = DEFAULT_CONFIG_PATH, *, check_secrets: bool = True) 
         password_hash=w.str("password_hash", ""),
     )
 
+    relay, domains = _load_relay(cp, problems, unresolved, general, mailboxes, check_secrets, need)
+
     if problems:
         raise ConfigError(problems)
-    return Config(general, scoring, llm, checks, mailboxes, notify, learning, web, path=path)
+    return Config(general, scoring, llm, checks, mailboxes, notify, learning, web, relay=relay,
+                  domains=domains, path=path)
+
+
+_HOST_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}$")
+_ADDR_RE = re.compile(r"^[^@\s,;<>]+@[^@\s,;<>]+$")
+
+
+def _load_relay(cp, problems, unresolved, general, mailboxes, check_secrets, need):
+    r = _Reader(cp, "relay", problems, unresolved)
+    relay = RelayConfig(
+        enabled=r.bool("enabled", False),
+        hostname=r.str("hostname", "").lower().rstrip("."),
+        listen=r.str("listen", "all"),
+        port=r.int("port", 25, minimum=1),
+        milter_port=r.int("milter_port", 10030, minimum=1),
+        lmtp_port=r.int("lmtp_port", 10024, minimum=1),
+        reinject_port=r.int("reinject_port", 10025, minimum=1),
+        max_message_size_mb=r.int("max_message_size_mb", 50, minimum=1),
+        smtp_time_budget=r.int("smtp_time_budget", 60, minimum=5),
+        on_failure=r.str("on_failure", "tempfail").lower(),
+        postscreen=r.bool("postscreen", True),
+        tls_cert_file=r.str("tls_cert_file", ""),
+        tls_key_file=r.str("tls_key_file", ""),
+        quarantine_days=r.int("quarantine_days", 30, minimum=1),
+        report_schedule=r.str("report_schedule", "daily 08:00"),
+        report_to=[x.lower() for x in r.list("report_to", ["recipients"])],
+        report_from=r.str("report_from", "").lower(),
+        web_url=r.str("web_url", "").rstrip("/"),
+    )
+    if relay.on_failure not in ("tempfail", "accept"):
+        problems.append("[relay] on_failure: erlaubt sind tempfail, accept")
+    if parse_schedule(relay.report_schedule) is None:
+        problems.append("[relay] report_schedule: erwartet off, 'daily HH:MM' oder 'weekly mon HH:MM'")
+    for addr in relay.report_to:
+        if addr != "recipients" and not _ADDR_RE.match(addr):
+            problems.append(f"[relay] report_to: '{addr}' ist keine E-Mail-Adresse (oder 'recipients')")
+    if relay.report_from and not _ADDR_RE.match(relay.report_from):
+        problems.append("[relay] report_from: keine gültige E-Mail-Adresse")
+    if relay.web_url and not relay.web_url.startswith(("http://", "https://")):
+        problems.append("[relay] web_url: muss mit http:// oder https:// beginnen")
+    if bool(relay.tls_cert_file) != bool(relay.tls_key_file):
+        problems.append("[relay] tls_cert_file und tls_key_file nur gemeinsam angeben")
+    ports = [relay.milter_port, relay.lmtp_port, relay.reinject_port]
+    if len(set(ports)) != 3 or relay.port in ports:
+        problems.append("[relay] port, milter_port, lmtp_port und reinject_port müssen verschieden sein")
+    if relay.enabled and not _HOST_RE.match(relay.hostname):
+        problems.append("[relay] hostname: öffentlicher Name des Mailservers fehlt oder ist ungültig "
+                        "(z. B. mx.meine-domain.de)")
+
+    mailbox_names = {mb.name for mb in mailboxes}
+    domains: list[DomainConfig] = []
+    for section in cp.sections():
+        if not section.startswith("domain:"):
+            continue
+        name = section.split(":", 1)[1].strip().lower().rstrip(".")
+        if not _HOST_RE.match(name):
+            problems.append(f"[{section}]: '{name}' ist kein gültiger Domainname")
+            continue
+        if any(d.name == name for d in domains):
+            problems.append(f"[{section}]: Domain doppelt konfiguriert")
+            continue
+        d = _Reader(cp, section, problems, unresolved)
+        mailbox_map: dict[str, str] = {}
+        for entry in d.list("mailbox_map", []):
+            addr, sep, mbname = entry.partition("->")
+            addr, mbname = addr.strip().lower(), mbname.strip()
+            if not sep or not _ADDR_RE.match(addr) or not mbname:
+                problems.append(f"[{section}] mailbox_map: '{entry}' – erwartet 'adresse -> postfach'")
+                continue
+            mailbox_map[addr] = mbname
+        dom = DomainConfig(
+            name=name,
+            enabled=d.bool("enabled", True),
+            delivery=d.str("delivery", "smtp").lower(),
+            deliver_to=d.str("deliver_to", ""),
+            deliver_tls=d.str("deliver_tls", "may").lower(),
+            deliver_username=d.str("deliver_username", ""),
+            deliver_password=d.str("deliver_password", ""),
+            recipients=d.str("recipients", "verify").lower(),
+            recipient_list=[a.lower() for a in d.list("recipient_list", [])],
+            mailbox_map=mailbox_map,
+            catchall_mailbox=d.str("catchall_mailbox", ""),
+            on_suspect=d.str("on_suspect", "tag").lower(),
+            on_spam=d.str("on_spam", "quarantine").lower(),
+            on_phishing=d.str("on_phishing", "quarantine").lower(),
+            dry_run=d.bool("dry_run", general.dry_run),
+        )
+        if dom.delivery not in RELAY_DELIVERY:
+            problems.append(f"[{section}] delivery: erlaubt sind {', '.join(RELAY_DELIVERY)}")
+        for key, allowed in RELAY_ACTIONS.items():
+            if getattr(dom, key) not in allowed:
+                problems.append(f"[{section}] {key}: erlaubt sind {', '.join(allowed)}")
+        if dom.delivery == "smtp":
+            host, port = dom.deliver_host, dom.deliver_port
+            if not host:
+                problems.append(f"[{section}] deliver_to: Zielserver fehlt (z. B. mx00.ionos.de oder 192.168.1.20:25)")
+            elif port < 1 or port > 65535:
+                problems.append(f"[{section}] deliver_to: ungültiger Port")
+            elif relay.hostname and host.lower() == relay.hostname:
+                problems.append(f"[{section}] deliver_to: zeigt auf diesen Server selbst (Mailschleife)")
+            if dom.deliver_tls not in RELAY_TLS:
+                problems.append(f"[{section}] deliver_tls: erlaubt sind {', '.join(RELAY_TLS)}")
+            if dom.recipients not in RELAY_RECIPIENTS:
+                problems.append(f"[{section}] recipients: erlaubt sind {', '.join(RELAY_RECIPIENTS)}")
+            if dom.recipients == "list" and not dom.recipient_list:
+                problems.append(f"[{section}] recipient_list: bei recipients = list erforderlich")
+            for a in dom.recipient_list:
+                if not _ADDR_RE.match(a) or not a.endswith("@" + name):
+                    problems.append(f"[{section}] recipient_list: '{a}' gehört nicht zu {name}")
+            if dom.deliver_username and not dom.deliver_password and check_secrets:
+                need(section, "deliver_password", "fehlt")
+        else:
+            if not dom.mailbox_map and not dom.catchall_mailbox:
+                problems.append(f"[{section}]: bei delivery = imap mailbox_map oder catchall_mailbox angeben")
+            for addr, mbname in dom.mailbox_map.items():
+                if not addr.endswith("@" + name):
+                    problems.append(f"[{section}] mailbox_map: '{addr}' gehört nicht zu {name}")
+                if mbname not in mailbox_names:
+                    problems.append(f"[{section}] mailbox_map: Postfach '{mbname}' gibt es nicht ([mailbox:{mbname}])")
+            if dom.catchall_mailbox and dom.catchall_mailbox not in mailbox_names:
+                problems.append(f"[{section}] catchall_mailbox: Postfach '{dom.catchall_mailbox}' gibt es nicht")
+        domains.append(dom)
+    if relay.enabled and not any(d.enabled for d in domains):
+        problems.append("[relay] enabled = true, aber keine aktive [domain:...] konfiguriert")
+    return relay, domains
 
 
 def missing_example_keys(config_path: str, example_path: str) -> list[str]:
@@ -545,7 +779,7 @@ def missing_example_keys(config_path: str, example_path: str) -> list[str]:
         return []
     missing = []
     for section in ex.sections():
-        if section.startswith("mailbox:"):
+        if section.startswith(("mailbox:", "domain:")):
             continue
         if not cfg.has_section(section):
             missing.append(f"[{section}]")

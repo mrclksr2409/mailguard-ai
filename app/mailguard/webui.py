@@ -25,8 +25,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 from mailguard import __version__
 from mailguard.config import (
-    CHECK_NAMES, ChecksConfig, ConfigError, GeneralConfig, LearningConfig, LLMConfig, MailboxConfig,
-    NotifyConfig, ScoringConfig, load_config,
+    CHECK_NAMES, ChecksConfig, ConfigError, DomainConfig, GeneralConfig, LearningConfig, LLMConfig,
+    MailboxConfig, NotifyConfig, RelayConfig, ScoringConfig, load_config,
 )
 from mailguard.configui import CHECK_LABELS, PROVIDER_LABELS, env_name_for, validate_state
 from mailguard.engine import VERDICT_LABELS
@@ -130,8 +130,64 @@ SETTINGS: list[tuple[str, str, list[tuple]]] = [
         ("mail_to", "Empfänger", "str", None),
     ]),
 ]
+RELAY_SETTINGS: list[tuple[str, str, list[tuple]]] = [
+    ("relay", "Relay-Einstellungen", [
+        ("enabled", "Relay aktiv (Postfix nimmt auf Port 25 Mails für die Domains an)", "bool", None),
+        ("hostname", "Öffentlicher Name des Mailservers (MX-Record), z. B. mx.meine-domain.de", "str", None),
+        ("port", "Port für eingehende Mails (Port-Forwarding aus dem Internet)", "int", None),
+        ("smtp_time_budget", "Sekunden, die die KI während der SMTP-Sitzung brauchen darf", "int", None),
+        ("on_failure", "Wenn mailguard nicht läuft", "choice", ["tempfail", "accept"]),
+        ("postscreen", "Bots vor dem SMTP-Dialog abweisen (postscreen)", "bool", None),
+        ("max_message_size_mb", "Maximale Mailgröße (MB)", "int", None),
+        ("quarantine_days", "Quarantäne aufbewahren (Tage)", "int", None),
+        ("report_schedule", "Quarantänebericht: off | daily 08:00 | weekly mon 08:00", "str", None),
+        ("report_to", "Bericht an: recipients (jeder Empfänger seine Mails) und/oder Adressen", "str", None),
+        ("report_from", "Absender des Berichts (leer = postmaster@hostname)", "str", None),
+        ("web_url", "Adresse dieses Dashboards für Freigabe-Links, z. B. http://192.168.1.50:8080", "str", None),
+        ("tls_cert_file", "TLS-Zertifikat (leer = Let's Encrypt, sonst selbstsigniert)", "str", None),
+        ("tls_key_file", "TLS-Schlüssel", "str", None),
+    ]),
+]
+
+DOMAIN_FIELDS = [
+    ("enabled", "Domain aktiv", "bool", None),
+    ("delivery", "Zustellung nach der Prüfung", "choice", ["imap", "smtp"]),
+    ("mailbox_map", "IMAP: Empfänger -> Postfach, kommagetrennt (z. B. ich@meine-domain.de -> privat)", "text", None),
+    ("catchall_mailbox", "IMAP: alle anderen Empfänger in dieses Postfach (leer = ablehnen)", "str", None),
+    ("deliver_to", "SMTP: Zielserver host[:port], z. B. mail.intern.lan:25", "str", None),
+    ("deliver_tls", "SMTP: Verschlüsselung zum Zielserver", "choice", ["may", "encrypt", "none"]),
+    ("deliver_username", "SMTP: Benutzer (optional)", "str", None),
+    ("deliver_password", "SMTP: Passwort", "secret", None),
+    ("recipients", "SMTP: gültige Empfänger", "choice", ["verify", "list", "catchall"]),
+    ("recipient_list", "SMTP: Empfängerliste (bei „Liste“), kommagetrennt", "text", None),
+    ("on_suspect", "Verdacht", "choice", ["tag", "quarantine"]),
+    ("on_spam", "Spam", "choice", ["quarantine", "tag", "reject"]),
+    ("on_phishing", "Phishing", "choice", ["quarantine", "reject", "tag"]),
+    ("dry_run", "Dry-Run (alles zustellen und nur markieren)", "bool", None),
+]
+
+QUARANTINE_STATES = {"held": "zurückgehalten", "released": "freigegeben", "deleted": "gelöscht",
+                     "expired": "abgelaufen"}
+
+CHOICE_LABELS = {
+    "tag": "zustellen & markieren (IMAP: in den passenden Ordner)",
+    "quarantine": "Quarantäne",
+    "reject": "schon beim Absender ablehnen",
+    "imap": "per IMAP direkt ins Postfach (empfohlen bei externen Anbietern)",
+    "smtp": "per SMTP an einen Mailserver",
+    "may": "TLS, wenn angeboten",
+    "encrypt": "nur verschlüsselt",
+    "none": "unverschlüsselt",
+    "verify": "beim Zielserver nachfragen",
+    "list": "feste Liste",
+    "catchall": "alle annehmen",
+    "tempfail": "Absender soll es später erneut versuchen (empfohlen)",
+    "accept": "ungefiltert annehmen",
+}
+
 _DEFAULTS = {"general": GeneralConfig(), "scoring": ScoringConfig(), "llm": LLMConfig(),
-             "checks": ChecksConfig(), "learning": LearningConfig(), "notify": NotifyConfig()}
+             "checks": ChecksConfig(), "learning": LearningConfig(), "notify": NotifyConfig(),
+             "relay": RelayConfig()}
 
 MAILBOX_FIELDS = [
     ("host", "IMAP-Server", "str", None),
@@ -285,6 +341,8 @@ class WebApp:
                ip: str) -> Response:
         if path == "/login":
             return self.page_login(method, form, ip)
+        if path.startswith("/q/"):
+            return self.page_release_link(method, path, ip)
         sess = self.session(cookie_token)
         if sess is None:
             return redirect("/login")
@@ -310,6 +368,10 @@ class WebApp:
                 return self.page_raw_config(sess, method, form)
             if parts[0] == "service":
                 return self.page_service(sess)
+            if parts[0] == "relay":
+                return self.page_relay(sess, method, parts[1:], form)
+            if parts[0] == "quarantine":
+                return self.page_quarantine(sess, method, parts[1:], form, query)
         except Exception as exc:
             log.exception("Fehler in %s", path)
             return Response(500, self.layout(sess, "Fehler", f"<pre>{e(exc)}</pre>"))
@@ -326,7 +388,7 @@ class WebApp:
         if sess is not None:
             nav = ("<a href='/'>Übersicht</a><a href='/messages'>Entscheidungen</a><a href='/learning'>Lernen &amp; "
                    "Listen</a><a href='/settings'>Einstellungen</a><a href='/config'>config.ini</a>"
-                   "<a href='/service'>Dienst &amp; Log</a><a href='/logout' style='margin-left:auto'>Abmelden</a>")
+                   "<a href='/relay'>Relay</a><a href='/quarantine'>Quarantäne</a><a href='/service'>Dienst &amp; Log</a><a href='/logout' style='margin-left:auto'>Abmelden</a>")
             for kind, text in sess.pop("flash", []):
                 flashes += f"<div class='flash {e(kind)}'>{text}</div>"
             sess["flash"] = []
@@ -396,6 +458,22 @@ class WebApp:
                      f"<small>Letzte Bewertung: {e(stats['last'] or '–')}</small><br>"
                      f"<a href='/messages?mailbox={quote(name)}'>Entscheidungen ansehen</a></div>")
         body += "<div class='card'><a href='/mailbox/new'>+ Postfach hinzufügen</a></div></div>"
+
+        domains = [sec.split(":", 1)[1] for sec in ini.sections() if sec.startswith("domain:")]
+        if domains or _bool(ini.get("relay", "enabled", ""), False):
+            relay_on = _bool(ini.get("relay", "enabled", ""), False)
+            held = db.quarantine_counts().get("held", 0)
+            relay_stats: dict[str, int] = {}
+            for key, stats in overview.items():
+                if key.startswith("relay:"):
+                    for k, n in stats["verdicts"].items():
+                        relay_stats[k] = relay_stats.get(k, 0) + n
+            counts = " · ".join(f"<span class='{k}'>{VERDICT_LABELS[k]}: {relay_stats.get(k, 0)}</span>"
+                                for k in ("ham", "suspect", "spam", "phishing"))
+            body += (f"<h3>Relay (MX) <small>(letzte 7 Tage)</small></h3><div class='card'>"
+                     f"<span class='badge'>{'aktiv' if relay_on else 'aus'}</span> {len(domains)} Domain(s): "
+                     f"{e(', '.join(domains) or '–')}<p>{counts}</p><a href='/quarantine'>Quarantäne: {held} "
+                     f"zurückgehalten</a> · <a href='/relay'>Relay verwalten</a></div>")
 
         from mailguard.learning import Learner
         learner = Learner(db, cfg.learning if cfg else LearningConfig())
@@ -651,9 +729,10 @@ class WebApp:
         ini, env = self.ini(), self.env()
         if method == "POST":
             section = form.get("section", "")
-            spec = next((f for s, _t, f in SETTINGS if s == section), None)
+            spec = next((f for s, _t, f in SETTINGS + RELAY_SETTINGS if s == section), None)
             if spec is None:
                 return redirect("/settings")
+            back = "/relay" if section == "relay" else f"/settings#{section}"
             if form.get("test_llm"):
                 return self._llm_test(sess)
             for key, _label, kind, extra in spec:
@@ -680,7 +759,7 @@ class WebApp:
                 self.flash(sess, "err", "Nicht gespeichert:<br>" + "<br>".join(e(p) for p in problems))
             else:
                 self.flash(sess, "ok", "Gespeichert – der Filterdienst übernimmt die Änderung automatisch")
-            return redirect(f"/settings#{section}")
+            return redirect(back)
 
         body = ""
         for section, title, spec in SETTINGS:
@@ -752,18 +831,353 @@ class WebApp:
                 "<p><button>Prüfen &amp; speichern</button></p></form>")
         return self.layout(sess, "config.ini", body)
 
+    # -- pages: relay (MX) -------------------------------------------------------------
+
+    def _domain_names(self, ini: IniEditor) -> list[str]:
+        return [sec.split(":", 1)[1] for sec in ini.sections() if sec.startswith("domain:")]
+
+    def page_relay(self, sess: dict, method: str, parts: list[str], form: dict) -> Response:
+        if parts and parts[0] == "domain":
+            return self.page_domain(sess, method, parts[1:], form)
+        if method == "POST" and parts and parts[0] == "flush":
+            from mailguard.relay.postfix import flush_queue
+            out = flush_queue()
+            self.flash(sess, "ok", "Warteschlange wird zugestellt" + (f": {e(out)}" if out else ""))
+            return redirect("/relay")
+        ini = self.ini()
+        cfg = self.config()
+        body = ""
+        if not _bool(ini.get("relay", "enabled", ""), False):
+            body += ("<div class='flash warn'>Der Relay-Modus ist aus. So geht's los:<ol>"
+                     "<li>Im Container einmalig <code>mailguard relay setup</code> (installiert Postfix)</li>"
+                     "<li>Unten den öffentlichen Namen (hostname) eintragen und eine Domain anlegen – "
+                     "am besten mit Dry-Run</li><li>Relay aktivieren und speichern</li>"
+                     "<li>Port 25 im Router auf den Container weiterleiten, MX-Record der Domain auf den "
+                     "hostname setzen, „DNS prüfen“</li></ol></div>")
+        states = {u: _systemctl_active(u) for u in ("postfix", "mailguard-relay")}
+        body += "<div class='card'>" + " · ".join(
+            f"{u}: <b class='{'ham' if st == 'active' else 'spam'}'>{e(st)}</b>" for u, st in states.items())
+        from mailguard.relay.postfix import queue_summary
+        q = queue_summary()
+        if q["error"]:
+            body += f" · Warteschlange: <small>{e(q['error'][:150])}</small>"
+        else:
+            body += f" · Warteschlange: <b>{q['total']}</b> Mail(s), {len(q['deferred'])} verzögert"
+        counts = self.db().quarantine_counts()
+        body += (f" · <a href='/quarantine'>Quarantäne: {counts.get('held', 0)}</a>"
+                 f"<form method='post' action='/relay/flush' style='display:inline;margin-left:1rem'>"
+                 f"{self.csrf(sess)}<button>Warteschlange jetzt zustellen</button></form>")
+        if q["deferred"]:
+            body += "<table><tr><th>ID</th><th>An</th><th>Grund</th></tr>" + "".join(
+                f"<tr><td>{e(it['id'])}</td><td>{e(it['to'])}</td><td><small>{e(it['reason'][:200])}</small></td></tr>"
+                for it in q["deferred"][:20]) + "</table>"
+        body += "</div>"
+
+        body += "<h3>Domains</h3><div class='grid'>"
+        overview = self.db().mailbox_overview(7)
+        for name in self._domain_names(ini):
+            sec = f"domain:{name}"
+            dry = _bool(ini.get(sec, "dry_run", ""), _bool(ini.get("general", "dry_run", ""), True))
+            enabled = _bool(ini.get(sec, "enabled", ""), True)
+            delivery = ini.get(sec, "delivery", "smtp") or "smtp"
+            target = (ini.get(sec, "deliver_to", "") if delivery == "smtp"
+                      else "IMAP: " + (ini.get(sec, "mailbox_map", "") or ini.get(sec, "catchall_mailbox", "")))
+            stats = overview.get(f"relay:{name}", {"verdicts": {}, "last": None})
+            counts_txt = " · ".join(f"<span class='{k}'>{VERDICT_LABELS[k]}: {stats['verdicts'].get(k, 0)}</span>"
+                                    for k in ("ham", "suspect", "spam", "phishing"))
+            state = "deaktiviert" if not enabled else ("Dry-Run" if dry else "aktiv")
+            body += (f"<div class='card'><b><a href='/relay/domain/{quote(name)}'>{e(name)}</a></b> "
+                     f"<span class='badge'>{state}</span><br><small>→ {e(target[:80])}</small><p>{counts_txt}</p>"
+                     f"<a href='/messages?mailbox={quote('relay:' + name)}'>Entscheidungen ansehen</a></div>")
+        body += "<div class='card'><a href='/relay/domain/new'>+ Domain hinzufügen</a></div></div>"
+
+        for section, title, spec in RELAY_SETTINGS:
+            values = {}
+            for key, _label, kind, _extra in spec:
+                raw = ini.get(section, key, None)
+                if kind == "bool":
+                    d = default_for(section, key)
+                    values[key] = _bool(raw or "", d is True or str(d).lower() == "true")
+                else:
+                    values[key] = raw if raw is not None else default_for(section, key)
+            body += (f"<form method='post' action='/settings' class='card' id='{section}'>{self.csrf(sess)}"
+                     f"<input type='hidden' name='section' value='{section}'><h3>{e(title)}</h3>"
+                     + _render_fields(spec, values) + "<p><button>Speichern</button></p></form>")
+        body += ("<div class='card'><small>Änderungen werden automatisch an Postfix übergeben "
+                 "(Dienst mailguard-relay-apply). Zertifikat von Let's Encrypt: <code>mailguard relay cert</code> "
+                 "(Port 80 muss dafür von außen erreichbar sein).</small></div>")
+        if cfg is None:
+            body = "<div class='flash err'>Die Konfiguration ist fehlerhaft – siehe Übersicht.</div>" + body
+        return Response(200, self.layout(sess, "Relay (MX)", body))
+
+    def _domain_values(self, ini: IniEditor, name: str) -> dict:
+        sec = f"domain:{name}"
+        d = DomainConfig(name=name or "x")
+        values = {}
+        for key, _label, kind, _extra in DOMAIN_FIELDS:
+            if kind == "secret":
+                values[key] = ""
+            elif key == "dry_run":
+                values[key] = _bool(ini.get(sec, key, ""), _bool(ini.get("general", "dry_run", ""), True))
+            elif kind == "bool":
+                values[key] = _bool(ini.get(sec, key, ""), getattr(d, key))
+            elif key == "mailbox_map":
+                values[key] = ini.get(sec, key, "")
+            else:
+                values[key] = ini.get(sec, key, _d(d, key))
+        return values
+
+    def page_domain(self, sess: dict, method: str, parts: list[str], form: dict) -> Response:
+        import re
+        is_new = not parts or parts[0] == "new"
+        name = "" if is_new else parts[0].lower()
+        ini, env = self.ini(), self.env()
+        sec = f"domain:{name}"
+        if not is_new and not ini.has_section(sec):
+            return Response(404, self.layout(sess, "Nicht gefunden", "<p>Domain nicht gefunden.</p>"))
+        action = parts[1] if len(parts) > 1 else ""
+        var = "MAILGUARD_RELAY_PW_" + re.sub(r"[^A-Z0-9]", "_", name.upper())
+
+        if method == "POST" and action == "delete":
+            if ini.get(sec, "deliver_password", "") == f"${{{var}}}":
+                env.delete(var)
+            ini.remove_section(sec)
+            self._save_unchecked(ini, env)
+            self.flash(sess, "ok", f"Domain {e(name)} entfernt – Postfix nimmt für sie keine Mails mehr an")
+            return redirect("/relay")
+        if method == "POST" and action in ("test", "dns"):
+            return self._domain_check(sess, name, action)
+
+        if method == "POST":
+            if is_new:
+                name = form.get("name", "").strip().lower().rstrip(".")
+                if not re.fullmatch(r"([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{1,62}", name):
+                    self.flash(sess, "err", "Ungültiger Domainname")
+                    return redirect("/relay/domain/new")
+                sec = f"domain:{name}"
+                var = "MAILGUARD_RELAY_PW_" + re.sub(r"[^A-Z0-9]", "_", name.upper())
+                if ini.has_section(sec):
+                    self.flash(sess, "err", f"Domain {e(name)} gibt es schon")
+                    return redirect("/relay/domain/new")
+                ini.add_section(sec)
+            current = self._domain_values(ini, name)
+            for key, _label, kind, _extra in DOMAIN_FIELDS:
+                if kind == "secret":
+                    if form.get(key):
+                        env.set(var, form[key])
+                        ini.set(sec, key, f"${{{var}}}")
+                elif kind == "bool":
+                    value = key in form
+                    if is_new or value != current[key]:
+                        ini.set(sec, key, "true" if value else "false")
+                else:
+                    value = form.get(key, "").strip()
+                    if kind == "text":
+                        value = ", ".join(x.strip() for x in re.split(r"[,\n]", value) if x.strip())
+                    if is_new or value != str(current[key]):
+                        ini.set(sec, key, value)
+            problems = self.save(ini, env)
+            if problems:
+                self.flash(sess, "err", "Nicht gespeichert:<br>" + "<br>".join(e(p) for p in problems))
+                return Response(200, self._domain_form(sess, name, is_new, form))
+            self.flash(sess, "ok", f"Domain {e(name)} gespeichert – Postfix und Relay-Filter übernehmen die "
+                                   "Änderung automatisch")
+            return redirect(f"/relay/domain/{quote(name)}")
+        return Response(200, self._domain_form(sess, name, is_new))
+
+    def _domain_form(self, sess: dict, name: str, is_new: bool, posted: dict | None = None) -> str:
+        ini = self.ini()
+        values = self._domain_values(ini, name) if not is_new else {
+            "enabled": True, "delivery": "imap", "mailbox_map": "", "catchall_mailbox": "", "deliver_to": "",
+            "deliver_tls": "may", "deliver_username": "", "deliver_password": "", "recipients": "verify",
+            "recipient_list": "", "on_suspect": "tag", "on_spam": "quarantine", "on_phishing": "quarantine",
+            "dry_run": True}
+        if posted:
+            for key, _l, kind, _x in DOMAIN_FIELDS:
+                values[key] = (key in posted) if kind == "bool" else posted.get(key, values.get(key, ""))
+        has_pw = bool(ini.get(f"domain:{name}", "deliver_password", "")) if not is_new else False
+        mailboxes = [s.split(":", 1)[1] for s in ini.sections() if s.startswith("mailbox:")]
+        body = f"<form method='post' class='card'>{self.csrf(sess)}"
+        if is_new:
+            body += ("<label>Domain (z. B. meine-domain.de)</label>"
+                     f"<input type='text' name='name' value='{e((posted or {}).get('name', ''))}'>")
+        body += (f"<p><small>Vorhandene Postfächer für IMAP-Zustellung: {e(', '.join(mailboxes) or '– keine –')} "
+                 "(<a href='/mailbox/new'>Postfach anlegen</a>). Ein Postfach, das nur als Ziel dient, kann "
+                 "„Postfach aktiv“ ausgeschaltet haben.</small></p>")
+        body += _render_fields(DOMAIN_FIELDS, values, secret_set={"deliver_password": has_pw})
+        body += "<p><button>Speichern</button></p></form>"
+        if not is_new:
+            q = quote(name)
+            body += (f"<div class='card row'><form method='post' action='/relay/domain/{q}/test'>{self.csrf(sess)}"
+                     "<button>Zustellung testen</button></form>"
+                     f"<form method='post' action='/relay/domain/{q}/dns'>{self.csrf(sess)}"
+                     "<button>DNS prüfen (MX, A, PTR)</button></form>"
+                     f"<form method='post' action='/relay/domain/{q}/delete' onsubmit=\"return confirm("
+                     f"'Domain {e(name)} entfernen?')\">{self.csrf(sess)}"
+                     "<button class='danger'>Domain entfernen</button></form></div>")
+        return self.layout(sess, "Neue Domain" if is_new else f"Domain {name}", body)
+
+    def _domain_check(self, sess: dict, name: str, what: str) -> Response:
+        from mailguard.config import load_env_file
+        from mailguard.relay import diagnose
+        load_env_file(self.env_path, override=True)
+        try:
+            cfg = load_config(self.config_path, check_secrets=False)
+            dom = cfg.domain(name)
+            if dom is None:
+                raise ValueError("Domain nicht in der gespeicherten Konfiguration")
+            findings = diagnose.check_dns(cfg, name) if what == "dns" else diagnose.test_delivery(cfg, dom)
+        except Exception as exc:
+            self.flash(sess, "err", f"Prüfung fehlgeschlagen: {e(exc)}")
+            return redirect(f"/relay/domain/{quote(name)}")
+        icon = {True: "✓", False: "✗", None: "!"}
+        kind = "err" if any(f.ok is False for f in findings) else "ok"
+        self.flash(sess, kind, "<br>".join(f"{icon[f.ok]} {e(f.text)}" for f in findings))
+        return redirect(f"/relay/domain/{quote(name)}")
+
+    # -- pages: quarantine ----------------------------------------------------------------
+
+    def _quarantine(self):
+        from mailguard.learning import Learner
+        from mailguard.relay.quarantine import Quarantine
+        cfg = self.config()
+        db = self.db()
+        database = cfg.general.database if cfg else GeneralConfig().database
+        port = cfg.relay.reinject_port if cfg else RelayConfig().reinject_port
+        return Quarantine(db, database, port, Learner(db, cfg.learning if cfg else LearningConfig()))
+
+    def page_quarantine(self, sess: dict, method: str, parts: list[str], form: dict, query: dict) -> Response:
+        q = self._quarantine()
+        db = self.db()
+        if method == "POST":
+            ids = [int(x) for x in (form.get("ids", "") or "").split(",") if x.strip().isdigit()]
+            op = form.get("op", "")
+            done, errors = 0, []
+            for qid in ids:
+                try:
+                    if op == "release":
+                        q.release(qid)
+                    elif op == "delete":
+                        q.delete(qid)
+                    done += 1
+                except Exception as exc:
+                    errors.append(f"#{qid}: {exc}")
+            if done:
+                self.flash(sess, "ok", f"{done} Mail(s) {'freigegeben und zugestellt' if op == 'release' else 'gelöscht'}")
+            if errors:
+                self.flash(sess, "err", "<br>".join(e(x) for x in errors))
+            return redirect("/quarantine")
+        if parts and parts[0].isdigit():
+            return self._quarantine_detail(sess, q, int(parts[0]))
+        state = query.get("state", "held")
+        search = query.get("q", "")
+        rows = db.quarantine_list(state=None if state == "all" else state, search=search or None, limit=500)
+        sopts = "".join(f"<option value='{k}' {'selected' if k == state else ''}>{v}</option>" for k, v in
+                        (("held", "zurückgehalten"), ("released", "freigegeben"), ("deleted", "gelöscht"),
+                         ("expired", "abgelaufen"), ("all", "alle")))
+        body = (f"<form class='card row' method='get'><select name='state'>{sopts}</select>"
+                f"<input type='text' name='q' placeholder='Absender, Empfänger, Betreff' value='{e(search)}'>"
+                "<button>Filtern</button></form>")
+        body += "<div class='card'><table><tr><th>Zeit (UTC)</th><th>Ergebnis</th><th>Von</th><th>An</th>" \
+                "<th>Betreff</th><th></th></tr>"
+        for r in rows:
+            rcpts = ", ".join(json.loads(r["recipients"]))
+            reasons = json.loads(r["reasons"] or "[]")
+            actions = ""
+            if r["state"] == "held":
+                actions = "".join(
+                    f"<form method='post' style='display:inline'>{self.csrf(sess)}<input type='hidden' name='ids' "
+                    f"value='{r['id']}'><input type='hidden' name='op' value='{op}'><button {cls}>{label}</button></form> "
+                    for op, label, cls in (("release", "freigeben", ""), ("delete", "löschen", "class='danger'")))
+            else:
+                actions = f"<small>{e(QUARANTINE_STATES.get(r['state'], r['state']))}</small>"
+            body += (f"<tr><td>{e(r['created_at'][:16].replace('T', ' '))}</td>"
+                     f"<td class='{e(r['verdict'])}'>{e(VERDICT_LABELS.get(r['verdict'], r['verdict']))} {r['score']:g}</td>"
+                     f"<td>{e(r['from_addr'] or r['envelope_from'])}<br><small>{e(r['client_ip'])}</small></td>"
+                     f"<td>{e(rcpts)}</td><td><details><summary>{e(r['subject'] or '(ohne Betreff)')}</summary><small>"
+                     + "<br>".join(e(x) for x in reasons) + f"</small></details><a href='/quarantine/{r['id']}'>"
+                     f"<small>Header ansehen</small></a></td><td>{actions}</td></tr>")
+        if not rows:
+            body += "<tr><td colspan='6'><small>Keine Einträge.</small></td></tr>"
+        body += "</table></div>"
+        held = [str(r["id"]) for r in rows if r["state"] == "held"]
+        if held:
+            body += (f"<div class='card row'><form method='post' onsubmit=\"return confirm('Alle {len(held)} angezeigten "
+                     f"Mails löschen?')\">{self.csrf(sess)}<input type='hidden' name='ids' value='{','.join(held)}'>"
+                     "<input type='hidden' name='op' value='delete'><button class='danger'>alle angezeigten löschen"
+                     "</button></form><small>Freigeben lernt den Absender als erwünscht, Löschen bestätigt Spam."
+                     "</small></div>")
+        return Response(200, self.layout(sess, "Quarantäne", body))
+
+    def _quarantine_detail(self, sess: dict, q, qid: int) -> Response:
+        row = self.db().quarantine_get(qid)
+        if row is None:
+            return Response(404, self.layout(sess, "Nicht gefunden", "<p>Eintrag nicht gefunden.</p>"))
+        body = (f"<div class='card'><b class='{e(row['verdict'])}'>{e(VERDICT_LABELS.get(row['verdict']))}</b> "
+                f"(Score {row['score']:g}) · Status: {e(QUARANTINE_STATES.get(row['state'], row['state']))} · Client-IP {e(row['client_ip'])} · "
+                f"Envelope-From {e(row['envelope_from'] or '<>')}<br>An: {e(', '.join(json.loads(row['recipients'])))}"
+                "<ul>" + "".join(f"<li>{e(x)}</li>" for x in json.loads(row["reasons"])) + "</ul></div>")
+        if row["state"] == "held":
+            try:
+                head = q.raw(row).split(b"\r\n\r\n", 1)[0].decode("utf-8", "replace")
+            except OSError as exc:
+                head = f"Datei nicht lesbar: {exc}"
+            body += (f"<h3>Header</h3><div class='card'><pre style='white-space:pre-wrap;font-size:.8rem'>{e(head)}"
+                     "</pre><small>Der Inhalt der Mail wird aus Sicherheitsgründen nicht angezeigt.</small></div>")
+            body += "<div class='card row'>" + "".join(
+                f"<form method='post' action='/quarantine'>{self.csrf(sess)}<input type='hidden' name='ids' "
+                f"value='{row['id']}'><input type='hidden' name='op' value='{op}'><button {cls}>{label}</button></form>"
+                for op, label, cls in (("release", "freigeben &amp; zustellen", ""),
+                                       ("delete", "löschen", "class='danger'"))) + "</div>"
+        return Response(200, self.layout(sess, f"Quarantäne #{qid}", body))
+
+    def page_release_link(self, method: str, path: str, ip: str) -> Response:
+        """Release link from the quarantine report: /q/<id>/<token>, no login, token is the key."""
+        parts = [p for p in path.split("/") if p]
+        bad = Response(404, self.layout(None, "Link ungültig",
+                                        "<div class='card'>Dieser Link ist ungültig oder abgelaufen.</div>"))
+        if len(parts) != 3 or not parts[1].isdigit():
+            return bad
+        with self._lock:
+            recent = [t for t in self.failures.get(f"q:{ip}", []) if time.time() - t < 300]
+            self.failures[f"q:{ip}"] = recent
+            if len(recent) >= 20:
+                return bad
+        row = self.db().quarantine_get(int(parts[1]))
+        if row is None or not hmac.compare_digest(row["token"], parts[2]):
+            with self._lock:
+                self.failures.setdefault(f"q:{ip}", []).append(time.time())
+            return bad
+        info = (f"<p><b>Von:</b> {e(row['from_addr'] or row['envelope_from'])}<br><b>An:</b> "
+                f"{e(', '.join(json.loads(row['recipients'])))}<br><b>Betreff:</b> {e(row['subject'])}<br>"
+                f"<b>Bewertung:</b> {e(VERDICT_LABELS.get(row['verdict']))} (Score {row['score']:g})</p>")
+        if row["state"] != "held":
+            return Response(200, self.layout(None, "Quarantäne", f"<div class='card'>{info}<p>Diese Mail wurde "
+                                                                  f"bereits bearbeitet ({e(row['state'])}).</p></div>"))
+        if method == "POST":
+            try:
+                self._quarantine().release(row["id"])
+                msg = "<div class='flash ok'>Freigegeben – die Mail wird jetzt zugestellt.</div>"
+            except Exception as exc:
+                msg = f"<div class='flash err'>Freigabe fehlgeschlagen: {e(exc)}</div>"
+            return Response(200, self.layout(None, "Quarantäne", f"{msg}<div class='card'>{info}</div>"))
+        return Response(200, self.layout(None, "Mail freigeben",
+            f"<div class='card'>{info}<form method='post'><button>Mail freigeben und zustellen</button></form>"
+            "<p><small>Nur freigeben, wenn du den Absender kennst und die Mail erwartest.</small></p></div>"))
+
     # -- pages: service --------------------------------------------------------------------
 
     def page_service(self, sess: dict) -> Response:
         body = "<div class='card'>"
-        for unit in ("mailguard", "mailguard-web", "ollama"):
+        for unit in ("mailguard", "mailguard-web", "mailguard-relay", "postfix", "ollama"):
             state = _systemctl_active(unit)
-            if state in ("", "unknown") and unit == "ollama":
+            if state in ("", "unknown", "inactive") and unit in ("ollama", "mailguard-relay", "postfix"):
                 continue
             body += f"{e(unit)}: <b class='{'ham' if state == 'active' else 'spam'}'>{e(state)}</b><br>"
         body += "</div>"
         try:
-            out = subprocess.run(["journalctl", "-u", "mailguard", "-n", "150", "--no-pager", "-o", "short-iso"],
+            out = subprocess.run(["journalctl", "-u", "mailguard", "-u", "mailguard-relay", "-n", "150",
+                                  "--no-pager", "-o", "short-iso"],
                                  capture_output=True, text=True, timeout=10)
             logtext = out.stdout or out.stderr
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -793,7 +1207,7 @@ def _render_fields(spec, values: dict, secret_set: dict | None = None) -> str:
             out += (f"<label class='row'><input type='checkbox' name='{key}' {'checked' if value else ''}> "
                     f"{e(label)}</label>")
         elif kind == "choice":
-            labels = PROVIDER_LABELS if key == "provider" else {}
+            labels = PROVIDER_LABELS if key == "provider" else CHOICE_LABELS
             opts = "".join(f"<option value='{e(c)}' {'selected' if str(value) == c else ''}>{e(labels.get(c, c) or '(Standard)')}</option>"
                            for c in extra)
             out += f"<label>{e(label)}</label><select name='{key}'>{opts}</select>"
@@ -801,6 +1215,8 @@ def _render_fields(spec, values: dict, secret_set: dict | None = None) -> str:
             hint = "gesetzt – leer lassen = unverändert" if (secret_set or {}).get(key) else "nicht gesetzt"
             out += (f"<label>{e(label)} <small>({hint})</small></label>"
                     f"<input type='password' name='{key}' autocomplete='new-password'>")
+        elif kind == "text":
+            out += f"<label>{e(label)}</label><textarea name='{key}' rows='3'>{e(value)}</textarea>"
         else:
             itype = "number' step='any" if kind in ("int", "float") else "text"
             out += f"<label>{e(label)}</label><input type='{itype}' name='{key}' value='{e(value)}'>"

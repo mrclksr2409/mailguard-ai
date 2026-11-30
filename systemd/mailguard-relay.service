@@ -1,0 +1,32 @@
+[Unit]
+Description=mailguard-ai – Relay-Filter (Milter für Postfix, IMAP-Zustellung, Quarantäne)
+Documentation=https://github.com/mrclksr2409/mailguard-ai
+After=network-online.target ollama.service
+Wants=network-online.target
+Before=postfix.service
+
+[Service]
+Type=simple
+User=mailguard
+Group=mailguard
+EnvironmentFile=-/etc/mailguard/mailguard.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/mailguard/venv/bin/mailguard relay run
+# 75 = interne Ports geändert, sofort neu starten
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/mailguard /var/log/mailguard
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

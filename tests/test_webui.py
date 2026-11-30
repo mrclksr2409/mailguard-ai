@@ -187,3 +187,64 @@ def test_collector_reloads_on_config_change(config, db, dns, tmp_path):
     os.utime(watched, (time.time() + 5, time.time() + 5))
     t.join(timeout=5)
     assert result.get("r") == "reload"
+
+
+# --- relay (MX) ------------------------------------------------------------------------
+
+def test_relay_pages_and_domain_editor(app):
+    token, csrf = login(app)
+    assert "Relay-Modus ist aus" in app.handle("GET", "/relay", {}, {}, token, "10.0.0.1").body
+    form = {"csrf": csrf, "name": "Neu.Example", "enabled": "on", "delivery": "imap",
+            "mailbox_map": "ich@neu.example -> test\ninfo@neu.example -> test", "catchall_mailbox": "",
+            "deliver_to": "", "deliver_tls": "may", "recipients": "verify", "recipient_list": "",
+            "on_suspect": "tag", "on_spam": "quarantine", "on_phishing": "reject", "dry_run": "on"}
+    r = app.handle("POST", "/relay/domain/new", {}, form, token, "10.0.0.1")
+    assert r.status == 303 and r.headers["Location"] == "/relay/domain/neu.example"
+    cfg = load_config(app.config_path)
+    dom = cfg.domain("neu.example")
+    assert dom.mailbox_map == {"ich@neu.example": "test", "info@neu.example": "test"} and dom.dry_run
+    # invalid: SMTP without target is refused, nothing written
+    bad = dict(form, delivery="smtp", deliver_to="")
+    r = app.handle("POST", "/relay/domain/neu.example", {}, bad, token, "10.0.0.1")
+    assert r.status == 200 and "Zielserver fehlt" in r.body
+    assert load_config(app.config_path).domain("neu.example").delivery == "imap"
+    # SMTP password goes to the env file
+    ok = dict(form, delivery="smtp", deliver_to="mail.intern.lan", deliver_username="u", deliver_password="pw1")
+    app.handle("POST", "/relay/domain/neu.example", {}, ok, token, "10.0.0.1")
+    assert EnvEditor.load(app.env_path).get("MAILGUARD_RELAY_PW_NEU_EXAMPLE") == "pw1"
+    assert "pw1" not in open(app.config_path).read()
+    # relay settings
+    from mailguard.webui import RELAY_SETTINGS, default_for
+    settings = {k: str(default_for("relay", k)) for k, _l, kind, _x in RELAY_SETTINGS[0][2] if kind != "bool"}
+    settings.update({"csrf": csrf, "section": "relay", "enabled": "on", "postscreen": "on",
+                     "hostname": "mx.firma.de", "report_schedule": "daily 07:15"})
+    r = app.handle("POST", "/settings", {}, settings, token, "10.0.0.1")
+    assert r.headers["Location"] == "/relay"
+    cfg = load_config(app.config_path, check_secrets=False)
+    assert cfg.relay.enabled and cfg.relay.report_schedule == "daily 07:15"
+    r = app.handle("POST", "/relay/domain/neu.example/delete", {}, {"csrf": csrf}, token, "10.0.0.1")
+    assert "[domain:neu.example]" not in open(app.config_path).read()
+
+
+def test_quarantine_page_and_release_link(app):
+    from mailguard.relay.quarantine import Quarantine
+    token, csrf = login(app)
+    db = app.db()
+    cfg = load_config(app.config_path)
+    q = Quarantine(db, cfg.general.database)
+    qid = q.store(b"Subject: Gewinn\r\n\r\nx\r\n", domain="firma.de", envelope_from="s@bad.example",
+                  recipients=["chef@firma.de"], from_addr="s@bad.example", subject="Gewinn <b>",
+                  message_id="<q1@x>", client_ip="203.0.113.5", score=11, verdict="spam", reasons=["x (+11)"])
+    body = app.handle("GET", "/quarantine", {}, {}, token, "10.0.0.1").body
+    assert "Gewinn &lt;b&gt;" in body and "freigeben" in body
+    assert "Gewinn" in app.handle("GET", f"/quarantine/{qid}", {}, {}, token, "10.0.0.1").body
+    row = db.quarantine_get(qid)
+    # public link: wrong token -> 404, right token -> confirmation page (no login needed)
+    assert app.handle("GET", f"/q/{qid}/falsch", {}, {}, None, "9.9.9.9").status == 404
+    r = app.handle("GET", f"/q/{qid}/{row['token']}", {}, {}, None, "9.9.9.9")
+    assert r.status == 200 and "freigeben" in r.body
+    # delete via dashboard
+    r = app.handle("POST", "/quarantine", {}, {"csrf": csrf, "ids": str(qid), "op": "delete"}, token, "10.0.0.1")
+    assert db.quarantine_get(qid)["state"] == "deleted"
+    r = app.handle("GET", f"/q/{qid}/{row['token']}", {}, {}, None, "9.9.9.9")
+    assert "bereits bearbeitet" in r.body

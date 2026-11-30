@@ -105,6 +105,35 @@ MIGRATIONS: list[str] = [
     );
     CREATE INDEX idx_learn_items_open ON learn_items(mailbox, state);
     """,
+    # 3: relay mode (MX): envelope data and quarantine
+    """
+    ALTER TABLE messages ADD COLUMN source TEXT NOT NULL DEFAULT 'imap';
+    ALTER TABLE messages ADD COLUMN client_ip TEXT;
+    ALTER TABLE messages ADD COLUMN envelope_from TEXT;
+    ALTER TABLE messages ADD COLUMN recipients TEXT;
+    ALTER TABLE messages ADD COLUMN queue_id TEXT;
+    CREATE TABLE quarantine (
+        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        token         TEXT NOT NULL UNIQUE,
+        domain        TEXT NOT NULL,
+        envelope_from TEXT NOT NULL DEFAULT '',
+        recipients    TEXT NOT NULL,
+        from_addr     TEXT,
+        subject       TEXT,
+        message_id    TEXT,
+        client_ip     TEXT,
+        score         REAL NOT NULL,
+        verdict       TEXT NOT NULL,
+        reasons       TEXT NOT NULL,
+        path          TEXT NOT NULL,
+        size          INTEGER NOT NULL,
+        state         TEXT NOT NULL DEFAULT 'held',
+        reported      INTEGER NOT NULL DEFAULT 0,
+        created_at    TEXT NOT NULL,
+        updated_at    TEXT NOT NULL
+    );
+    CREATE INDEX idx_quarantine_state ON quarantine(state, created_at);
+    """,
 ]
 
 
@@ -219,6 +248,99 @@ class Database:
                  (subject or "")[:200], round(score, 2), verdict, int(llm_used), llm_class,
                  llm_conf, json.dumps(reasons, ensure_ascii=False), action, int(dry_run), _now()),
             )
+
+    def record_relay(self, *, domain: str, queue_id: str | None, message_id: str | None,
+                     from_addr: str | None, from_domain: str | None, subject: str | None, score: float,
+                     verdict: str, llm_used: bool, llm_class: str | None, llm_conf: float | None,
+                     reasons: list[str], action: str, dry_run: bool, client_ip: str | None,
+                     envelope_from: str | None, recipients: list[str]) -> None:
+        """One decision of the relay (MX) mode. uid is a unique stamp, the folder is 'relay'."""
+        import time as _time
+        with self._lock, self.conn:
+            uid = _time.time_ns() // 1000
+            while self.conn.execute("SELECT 1 FROM messages WHERE mailbox=? AND folder='relay' AND "
+                                    "uidvalidity=0 AND uid=?", (f"relay:{domain}", uid)).fetchone():
+                uid += 1
+            self.conn.execute(
+                "INSERT INTO messages (mailbox, folder, uidvalidity, uid, message_id, from_addr, from_domain, "
+                "subject, score, verdict, llm_used, llm_class, llm_conf, reasons, action, dry_run, created_at, "
+                "source, client_ip, envelope_from, recipients, queue_id) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (f"relay:{domain}", "relay", 0, uid, message_id, from_addr, from_domain, (subject or "")[:200],
+                 round(score, 2), verdict, int(llm_used), llm_class, llm_conf,
+                 json.dumps(reasons, ensure_ascii=False), action, int(dry_run), _now(), "relay", client_ip,
+                 envelope_from, ", ".join(recipients)[:500], queue_id),
+            )
+
+    # -- quarantine -----------------------------------------------------------
+
+    def quarantine_add(self, *, token: str, domain: str, envelope_from: str, recipients: list[str],
+                       from_addr: str, subject: str, message_id: str, client_ip: str, score: float,
+                       verdict: str, reasons: list[str], path: str, size: int) -> int:
+        with self._lock, self.conn:
+            cur = self.conn.execute(
+                "INSERT INTO quarantine (token, domain, envelope_from, recipients, from_addr, subject, message_id, "
+                "client_ip, score, verdict, reasons, path, size, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (token, domain, envelope_from, json.dumps(recipients), from_addr, (subject or "")[:300],
+                 message_id, client_ip, round(score, 2), verdict, json.dumps(reasons, ensure_ascii=False),
+                 path, size, _now(), _now()),
+            )
+            return int(cur.lastrowid)
+
+    def quarantine_get(self, qid: int) -> sqlite3.Row | None:
+        with self._lock:
+            return self.conn.execute("SELECT * FROM quarantine WHERE id=?", (qid,)).fetchone()
+
+    def quarantine_list(self, state: str | None = "held", limit: int = 500, search: str | None = None,
+                        domain: str | None = None) -> list[sqlite3.Row]:
+        sql, params = "SELECT * FROM quarantine WHERE 1=1", []
+        if state:
+            sql += " AND state=?"
+            params.append(state)
+        if domain:
+            sql += " AND domain=?"
+            params.append(domain)
+        if search:
+            sql += " AND (from_addr LIKE ? OR subject LIKE ? OR recipients LIKE ?)"
+            params += [f"%{search}%"] * 3
+        sql += " ORDER BY id DESC LIMIT ?"
+        params.append(limit)
+        with self._lock:
+            return self.conn.execute(sql, params).fetchall()
+
+    def quarantine_set_state(self, qid: int, state: str) -> None:
+        with self._lock, self.conn:
+            self.conn.execute("UPDATE quarantine SET state=?, updated_at=? WHERE id=?", (state, _now(), qid))
+
+    def quarantine_unreported(self) -> list[sqlite3.Row]:
+        with self._lock:
+            return self.conn.execute(
+                "SELECT * FROM quarantine WHERE state='held' AND reported=0 ORDER BY id").fetchall()
+
+    def quarantine_mark_reported(self, ids: list[int]) -> None:
+        with self._lock, self.conn:
+            self.conn.executemany("UPDATE quarantine SET reported=1 WHERE id=?", [(i,) for i in ids])
+
+    def quarantine_expired(self, days: int) -> list[sqlite3.Row]:
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with self._lock:
+            return self.conn.execute(
+                "SELECT * FROM quarantine WHERE state='held' AND created_at < ?", (cutoff,)).fetchall()
+
+    def quarantine_counts(self) -> dict[str, int]:
+        with self._lock:
+            return {r[0]: r[1] for r in self.conn.execute("SELECT state, COUNT(*) FROM quarantine GROUP BY state")}
+
+    def kv_get(self, key: str, default: str = "") -> str:
+        with self._lock:
+            row = self.conn.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
+            return row[0] if row else default
+
+    def kv_set(self, key: str, value: str) -> None:
+        with self._lock, self.conn:
+            self.conn.execute("INSERT INTO kv (key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET "
+                              "value=excluded.value", (key, value))
 
     def last_verdict_for_message_id(self, mailbox: str, message_id: str) -> str | None:
         """Most recent non-dry-run verdict of a message, matched by Message-ID."""

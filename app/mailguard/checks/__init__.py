@@ -52,6 +52,7 @@ class CheckContext:
     state: dict[str, Any] = field(default_factory=dict)
     http_client: Any = None  # httpx.Client for RDAP lookups (optional)
     learner: Any = None      # mailguard.learning.Learner (created lazily)
+    relay: bool = False      # relay mode: we are the receiving server, no provider headers to trust
 
     def get_learner(self):
         if self.learner is None and self.db is not None:

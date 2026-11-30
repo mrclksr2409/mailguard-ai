@@ -101,6 +101,10 @@ def pick_authserv(counts, total: int) -> str | None:
 
 def check(msg, ctx: CheckContext) -> CheckResult:
     res = CheckResult(NAME)
+    if ctx.relay:
+        res.skipped = True
+        res.info("Relay-Modus: SPF/DKIM/DMARC werden selbst geprüft, fremde Authentication-Results ignoriert")
+        return res
     trusted_ids = trusted_authserv_ids(ctx.config.checks.trusted_authserv_id)
     if not trusted_ids:
         res.skipped = True

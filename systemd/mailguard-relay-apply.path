@@ -1,0 +1,10 @@
+[Unit]
+Description=mailguard-ai – Änderungen an config.ini an Postfix übergeben
+
+[Path]
+PathChanged=/etc/mailguard/config.ini
+PathChanged=/etc/mailguard/mailguard.env
+Unit=mailguard-relay-apply.service
+
+[Install]
+WantedBy=multi-user.target

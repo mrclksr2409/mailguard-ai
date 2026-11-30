@@ -129,6 +129,17 @@ if ! cmp -s "$MG_HOME/systemd/mailguard.service" /etc/systemd/system/mailguard.s
   run systemctl daemon-reload
   msg_ok "systemd-Unit aktualisiert"
 fi
+if [[ -f /etc/systemd/system/mailguard-relay.service ]]; then
+  for unit in mailguard-relay.service mailguard-relay-apply.service mailguard-relay-apply.path; do
+    if ! cmp -s "$MG_HOME/systemd/$unit" "/etc/systemd/system/$unit"; then
+      install -m 644 "$MG_HOME/systemd/$unit" "/etc/systemd/system/$unit"
+      run systemctl daemon-reload
+    fi
+  done
+  run "$MG_HOME/venv/bin/mailguard" relay apply --quiet || msg_warn "Postfix-Konfiguration konnte nicht übernommen werden"
+  run systemctl restart mailguard-relay || msg_warn "mailguard-relay startet nicht – journalctl -u mailguard-relay"
+  msg_ok "Relay-Dienst aktualisiert"
+fi
 if [[ -f "$MG_HOME/systemd/mailguard-web.service" ]]; then
   run "$MG_HOME/venv/bin/mailguard" web-setup --no-password || msg_warn "Web-Dashboard konnte nicht eingerichtet werden"
 fi

@@ -32,10 +32,11 @@ MG_REF=v0.1.0 bash -c "$(curl -fsSL https://raw.githubusercontent.com/mrclksr240
 3. [Konfiguration](#konfiguration)
 4. [Betrieb und CLI](#betrieb-und-cli)
 5. [Lernen aus Korrekturen](#lernen-aus-korrekturen)
-6. [Updates](#updates)
-7. [Datenschutz und Sicherheit](#datenschutz-und-sicherheit)
-8. [Troubleshooting](#troubleshooting)
-9. [Entwicklung](#entwicklung)
+6. [Relay-Modus (MX)](#relay-modus-mx)
+7. [Updates](#updates)
+8. [Datenschutz und Sicherheit](#datenschutz-und-sicherheit)
+9. [Troubleshooting](#troubleshooting)
+10. [Entwicklung](#entwicklung)
 
 ---
 
@@ -103,7 +104,7 @@ Entscheidung wird mit allen Begründungen in der Datenbank und im Log festgehalt
 
 - Proxmox VE 8 oder neuer
 - Internetzugang für den Container (IMAPS 993, DNS, HTTPS zur KI-API)
-- Eingehende Ports sind **nicht** nötig
+- Eingehende Ports sind **nicht** nötig – außer für den optionalen [Relay-Modus](#relay-modus-mx) (Port 25)
 
 ### Mit dem Einzeiler
 
@@ -461,6 +462,104 @@ an, die veraltete Option aus der Config zu entfernen (ohne Rückfrage: `--fix`).
 
 ---
 
+## Relay-Modus (MX)
+
+Zusätzlich zum IMAP-Modus kann mailguard als **eingehender Mailserver (MX)** für ganze Domains
+arbeiten. Die Mails werden dann bewertet, **bevor** sie zugestellt werden – eindeutiger Spam
+erreicht das Postfach gar nicht erst, sondern landet in der Quarantäne. Beide Modi lassen sich
+beliebig kombinieren: Domain A per Relay, Postfach B per IMAP.
+
+```
+Internet ──25──► Postfix (postscreen, TLS, nur eigene Domains, Empfängerprüfung)
+                    │  Milter: Bewertung noch während der SMTP-Sitzung
+                    ▼
+                 mailguard ──► zustellen / Quarantäne / ablehnen (550)
+                    │
+                    ├─ delivery = imap ─► direkt per IMAP ins Postfach (z. B. bei IONOS)
+                    └─ delivery = smtp ─► an einen Mailserver (Exchange, Mailcow, eigener Server …)
+```
+
+### Einrichten
+
+1. Im Container einmalig: `mailguard relay setup` (installiert Postfix und die Dienste
+   `mailguard-relay` und `mailguard-relay-apply`). Bei der Installation per `create-lxc.sh` kann
+   das gleich mit ausgewählt werden.
+2. Im Dashboard unter **Relay**: öffentlichen Namen (`hostname`, z. B. `mx.meine-domain.de`)
+   eintragen, **Domain hinzufügen**, zuerst mit **Dry-Run**, dann **Relay aktiv** setzen.
+   Änderungen übernimmt Postfix automatisch – kein Neustart nötig.
+3. Im Router **Port 25** (TCP) auf den Container weiterleiten.
+4. Beim DNS-Anbieter: `A`-Record für `mx.meine-domain.de` auf die öffentliche IP und den
+   **MX-Record** der Domain auf `mx.meine-domain.de` setzen. Alte MX-Einträge entfernen (oder mit
+   niedrigerer Priorität als Backup behalten – Mails über sie umgehen den Filter).
+5. Prüfen: **DNS prüfen** und **Zustellung testen** auf der Seite der Domain bzw.
+   `mailguard relay check-dns` und `mailguard relay test-delivery meine-domain.de`.
+6. Optional: TLS-Zertifikat von Let's Encrypt mit `mailguard relay cert` (dafür muss kurz auch
+   Port 80 auf den Container zeigen). Ohne eigenes Zertifikat wird ein selbstsigniertes genutzt –
+   für eingehende Mails funktioniert das, ist aber nicht schön.
+
+Läuft der mailguard-Dienst einmal nicht, antwortet Postfix mit „später erneut versuchen“ (4xx) –
+Absender stellen dann bis zu fünf Tage lang erneut zu, es geht nichts verloren.
+
+### Zustellung: IMAP oder SMTP
+
+| | `delivery = imap` | `delivery = smtp` |
+|---|---|---|
+| Wohin | per IMAP direkt in ein Postfach (`mailbox_map`, Postfächer aus `[mailbox:*]`) | an einen Mailserver (`deliver_to = host:port`) |
+| Gut für | Postfächer bei **externen Anbietern** (IONOS & Co.) | eigener Server im LAN, Exchange, Mailcow, Microsoft 365/Google mit „Inbound Gateway“ |
+| SPF/DMARC | kein Problem – die Mail wird nicht weitergeleitet | der Zielserver sieht die IP des Containers: Weiterleitungen an externe Anbieter scheitern oft an SPF/DMARC |
+| Spam-Ordner | Verdacht/Spam mit `tag` landen direkt im passenden Ordner | Header `X-Mailguard-Verdict`, `X-Spam-Flag` zum Sortieren |
+
+Bei IMAP-Zustellung greifen serverseitige Regeln/Weiterleitungen des Anbieters nicht (die Mail
+wird abgelegt, nicht zugestellt). Ein Postfach, das nur als Ziel dient, kann im Dashboard
+„Postfach aktiv“ ausgeschaltet haben; ist es aktiv, lernt mailguard dort wie gewohnt aus deinen
+Verschiebungen – Mails, die das Relay schon bewertet hat, werden nicht doppelt geprüft.
+
+### Was mit Spam passiert
+
+Pro Domain einstellbar (`on_suspect`, `on_spam`, `on_phishing`):
+
+- `tag` – zustellen und markieren (bei IMAP in den Spam-/Phishing-/Verdacht-Ordner)
+- `quarantine` – zurückhalten; Freigabe im Dashboard (**Quarantäne**) oder per Link im Bericht.
+  Freigeben lernt den Absender als erwünscht, Löschen bestätigt Spam.
+- `reject` – schon während der SMTP-Sitzung mit `550` ablehnen. Der Absender bekommt eine
+  Fehlermeldung, es entstehen keine Rückläufer an gefälschte Adressen.
+
+Default: Verdacht markieren, Spam und Phishing in die Quarantäne. Im **Dry-Run** wird alles
+zugestellt und nur markiert; im Log steht, was passiert wäre (`dry-run:quarantine`).
+
+Die KI-Stufe läuft auch im Relay-Modus, aber höchstens `smtp_time_budget` Sekunden (Default 60),
+damit der Absender nicht zu lange wartet. Dauert es länger, entscheidet Stufe 1.
+
+### Quarantänebericht
+
+`report_schedule = daily 08:00` (oder `weekly mon 08:00`, `off`) schickt regelmäßig eine Liste
+der neu zurückgehaltenen Mails – an jeden Empfänger seine eigenen (`report_to = recipients`)
+und/oder an feste Adressen. Mit `web_url` (Adresse des Dashboards) enthält jeder Eintrag einen
+Freigabe-Link. Das Dashboard bleibt dabei im LAN – die Links funktionieren nur von dort bzw. per VPN.
+Jetzt sofort senden: `mailguard relay report`.
+
+### Befehle
+
+```bash
+mailguard relay status                   # Dienste, Domains, Warteschlange, Quarantäne
+mailguard relay check-dns [domain]       # MX, A-Record, öffentliche IP, Reverse-DNS
+mailguard relay test-delivery <domain>   # Zielserver bzw. IMAP-Postfächer testen
+mailguard relay apply                    # Postfix-Konfiguration neu erzeugen (passiert automatisch)
+mailguard quarantine list                # zurückgehaltene Mails
+mailguard quarantine show|release|delete <id>
+journalctl -u mailguard-relay -f         # Entscheidungen live
+```
+
+### Stolperfallen
+
+- Manche Internetanschlüsse sperren eingehenden Port 25 – dann hilft nur der Provider (oder ein
+  Business-Tarif). Von außen testen, z. B. `swaks --to test@meine-domain.de --server mx.meine-domain.de`.
+- Für einen MX ist eine **feste öffentliche IP** sehr zu empfehlen.
+- Alte MX-Einträge beim Anbieter, die noch auf dessen Server zeigen, umgehen den Filter.
+- Ausgehende Mails laufen **nicht** über mailguard – nur eingehende.
+
+---
+
 ## Updates
 
 Im Container:
@@ -484,7 +583,11 @@ Tag statt `main` verwenden.
 ## Datenschutz und Sicherheit
 
 - Container unprivilegiert, Dienst läuft als eigener User `mailguard` mit systemd-Härtung
-- Keine eingehenden Ports, nur ausgehend IMAPS, DNS und HTTPS
+- Keine eingehenden Ports, nur ausgehend IMAPS, DNS und HTTPS – im Relay-Modus zusätzlich Port 25
+  (Postfix nimmt nur Mails für die konfigurierten Domains an, kein offenes Relay, Annahme nur für
+  gültige Empfänger, Ratenlimits pro IP)
+- Quarantäne-Mails liegen mit Rechten 600 unter `/var/lib/mailguard/quarantine` und werden nach
+  `quarantine_days` gelöscht; Dashboard und Quarantänebericht zeigen nur Header-Daten, nie den Inhalt
 - TLS-Zertifikatsprüfung für IMAP und APIs immer aktiv; unverschlüsselte IMAP-Verbindungen werden abgelehnt
 - Secrets nie im Log; Mailinhalte nur auf Log-Level `DEBUG`
 - An die KI gehen nur Betreff, Absendername und -domain, eine kompakte Zusammenfassung der
@@ -513,6 +616,9 @@ Tag statt `main` verwenden.
 | Viele Fehlalarme | im Dry-Run mit `mailguard recent -v` die Begründungen ansehen, Gewichte unter `[weights]` anpassen, `trusted_authserv_id` setzen |
 | KI-Antworten werden verworfen | Modell zu klein oder ohne JSON-Modus; anderes Modell wählen oder `max_output_tokens` erhöhen |
 | Dienst startet nicht | `journalctl -u mailguard -e` und `mailguard check-config` |
+| Relay: Absender bekommen „451 Service unavailable“ | `mailguard-relay` läuft nicht: `systemctl status mailguard-relay`, `journalctl -u mailguard-relay -e` |
+| Relay: Mails hängen in der Warteschlange | Dashboard → Relay zeigt den Grund; `mailguard relay test-delivery <domain>` |
+| Relay: „User unknown in relay recipient table“ | Empfänger fehlt in `mailbox_map`/`recipient_list` – oder `catchall_mailbox`/`recipients = catchall` setzen |
 | Dienst scheitert mit „namespace“-Fehlern | Container braucht `nesting=1` (Proxmox: Optionen → Features) |
 
 ---

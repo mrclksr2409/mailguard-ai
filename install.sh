@@ -94,6 +94,15 @@ msg_info "Web-Dashboard einrichten"
 run "$MG_HOME/venv/bin/mailguard" web-setup --no-password
 msg_ok "Web-Dashboard läuft auf Port 8080 (Passwort setzen: mailguard web-password)"
 
+if [[ "${MG_RELAY:-0}" == "1" ]] || [[ -f /etc/systemd/system/mailguard-relay.service ]]; then
+  msg_info "Relay-Modus (Postfix) einrichten"
+  if "$MG_HOME/venv/bin/mailguard" relay setup >>"$LOG_FILE" 2>&1; then
+    msg_ok "Relay-Modus eingerichtet (aktivieren im Dashboard unter Relay)"
+  else
+    msg_warn "Relay-Modus konnte nicht eingerichtet werden – Details: $LOG_FILE"
+  fi
+fi
+
 if [[ $FRESH_CONFIG -eq 1 ]]; then
   msg_warn "Dienst noch nicht gestartet – zuerst die Konfiguration anpassen"
 else

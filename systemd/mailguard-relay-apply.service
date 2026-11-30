@@ -1,0 +1,8 @@
+[Unit]
+Description=mailguard-ai – Postfix-Konfiguration aus config.ini übernehmen
+Documentation=https://github.com/mrclksr2409/mailguard-ai
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/mailguard/mailguard.env
+ExecStart=/opt/mailguard/venv/bin/mailguard relay apply --quiet

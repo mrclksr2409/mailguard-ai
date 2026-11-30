@@ -11,12 +11,14 @@
 #   MG_CLEANUP_ON_FAIL=1 remove a half-created container without asking
 #   MG_LOCAL_LLM=1       also install Ollama + a local model (asked interactively, default yes)
 #   MG_LLM_MODEL         local model (default qwen3.5:4b)
+#   MG_RELAY=1           also set up the relay mode (Postfix as MX, asked interactively, default no)
 set -Eeuo pipefail
 
 MG_REPO="${MG_REPO:-https://github.com/mrclksr2409/mailguard-ai}"
 MG_REF="${MG_REF:-main}"
 LOCAL_LLM="${MG_LOCAL_LLM:-1}"
 LLM_MODEL="${MG_LLM_MODEL:-qwen3.5:4b}"
+RELAY="${MG_RELAY:-0}"
 NONINTERACTIVE="${MG_NONINTERACTIVE:-0}"
 APP="mailguard-ai"
 LOG="/tmp/mailguard-install-$$.log"
@@ -208,8 +210,18 @@ ask_local_llm() {
   apply_resource_defaults
 }
 
+ask_relay() {
+  if whiptail --title "$APP" --defaultno --yesno \
+    "Relay-Modus (MX) mitinstallieren?\n\nDann nimmt mailguard Mails für ganze Domains direkt aus dem Internet an (Postfix auf Port 25), filtert sie und stellt sie per IMAP ins Postfach oder an einen Mailserver zu – mit Quarantäne und Quarantänebericht.\n\nVoraussetzung: Port 25 per Port-Forwarding auf den Container, MX-Record der Domain zeigt auf den Container.\n\nKann auch später nachgerüstet werden: mailguard relay setup" 18 74; then
+    RELAY=1
+  else
+    RELAY=0
+  fi
+}
+
 advanced_settings() {
   ask_local_llm
+  ask_relay
   if [[ "$LOCAL_LLM" == "1" ]]; then
     LLM_MODEL=$(wt_input "Ollama-Modell" "$LLM_MODEL") || exit 130
   fi
@@ -244,6 +256,7 @@ DNS:        ${DNS:-wie Host}
 Typ:        unprivilegiert, nesting=1, Autostart
 Version:    $MG_REF
 KI:         $( [[ "$LOCAL_LLM" == "1" ]] && echo "lokales Modell $LLM_MODEL (Ollama, ohne GPU)" || echo "später konfigurieren")
+Relay (MX): $( [[ "$RELAY" == "1" ]] && echo "ja (Postfix auf Port 25)" || echo "nein")
 EOF
 }
 
@@ -254,7 +267,7 @@ interactive() {
     "2" "Erweiterte Installation (alle Parameter einzeln)" \
     "3" "Abbrechen" 3>&1 1>&2 2>&3) || exit 130
   case "$choice" in
-    1) ask_local_llm; ask_credentials ;;
+    1) ask_local_llm; ask_relay; ask_credentials ;;
     2) advanced_settings ;;
     *) echo "Abgebrochen."; exit 0 ;;
   esac
@@ -357,7 +370,7 @@ install_app() {
   if [[ "$LOCAL_LLM" == "1" ]]; then
     msg_ok "Lokales Modell $LLM_MODEL wird mitinstalliert (Download mehrere GB, bitte Geduld)"
   fi
-  run "${cexec[@]}" MG_FROM_CREATE=1 MG_LOCAL_LLM="$LOCAL_LLM" MG_LLM_MODEL="$LLM_MODEL" \
+  run "${cexec[@]}" MG_FROM_CREATE=1 MG_LOCAL_LLM="$LOCAL_LLM" MG_LLM_MODEL="$LLM_MODEL" MG_RELAY="$RELAY" \
     bash /opt/mailguard/install.sh
   msg_ok "mailguard installiert"
 }
@@ -381,6 +394,7 @@ ${BD}  Nächste Schritte:${CL}
     mailguard check-config               # alles testen
     mailguard test-llm                   # lokale KI testen und Dauer messen
     journalctl -u mailguard -f           # Live-Log
+$( [[ "$RELAY" == "1" ]] && printf '    %s\n' "Relay einrichten: Dashboard → Relay (hostname, Domain), dann mailguard relay check-dns" )
 
   Neue Postfächer laufen standardmäßig im Dry-Run (nur bewerten, nichts verschieben).
   Update später im Container:  mailguard update

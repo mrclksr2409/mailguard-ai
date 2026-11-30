@@ -244,6 +244,11 @@ class MailboxWorker(threading.Thread):
 
         # user moved a mail we filtered back into a watched folder -> correction, never re-filter it
         previous = self.s.db.last_verdict_for_message_id(self.mb.name, msg.message_id)
+        if previous is None and self.s.learner is not None and msg.message_id:
+            # filed into a spam folder by the relay (delivery = imap)
+            item = self.s.learner.item(self.mb.name, msg.message_id)
+            if item is not None and item.state == "open" and item.folder and folder != item.folder:
+                previous = item.verdict
         if previous in (SPAM, PHISHING, SUSPECT):
             note = "Vom Nutzer zurückgeholt"
             learner = self.s.learner if self.mb.learn else None
@@ -265,6 +270,12 @@ class MailboxWorker(threading.Thread):
                     self.client.remove_flags([uid], list(actions.KEYWORDS.values()), silent=True)
                 except Exception:
                     pass
+            return
+
+        relayed = self._relay_verdict(msg)
+        if relayed is not None:
+            self.log.debug("UID %d %s: bereits vom Relay bewertet (%s, Score %g) – übersprungen",
+                           uid, folder, VERDICT_LABELS.get(relayed[0], relayed[0]), relayed[1])
             return
 
         ctx = self.s.check_context()
@@ -298,6 +309,16 @@ class MailboxWorker(threading.Thread):
         if self.s.notifier is not None:
             self.s.notifier.send(mailbox=self.mb.name, verdict=verdict, from_addr=msg.from_addr,
                                  subject=msg.subject, dry_run=self.mb.dry_run)
+
+    def _relay_verdict(self, msg):
+        """Mail that came in through our own relay carries a signed verdict - no second evaluation."""
+        if not msg.headers("X-Mailguard-Verdict"):
+            return None
+        from mailguard.relay import sign
+        try:
+            return sign.verified_verdict(sign.load_key(self.s.config.general.database), msg)
+        except OSError:
+            return None
 
     # -- learning ------------------------------------------------------------
 
