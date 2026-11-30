@@ -90,6 +90,10 @@ run systemctl daemon-reload
 run systemctl enable mailguard
 msg_ok "Dienst 'mailguard' aktiviert"
 
+msg_info "Web-Dashboard einrichten"
+run "$MG_HOME/venv/bin/mailguard" web-setup --no-password
+msg_ok "Web-Dashboard läuft auf Port 8080 (Passwort setzen: mailguard web-password)"
+
 if [[ $FRESH_CONFIG -eq 1 ]]; then
   msg_warn "Dienst noch nicht gestartet – zuerst die Konfiguration anpassen"
 else
@@ -106,6 +110,7 @@ if [[ -z "${MG_FROM_CREATE:-}" ]]; then
   cat <<EOF
 
 ${BD}Nächste Schritte:${CL}
+  0. Dashboard-Passwort:       mailguard web-password   (danach http://<ip>:8080)
   1. Einrichten (Menü):        mailguard-config
      oder von Hand:            nano $CONF_DIR/config.ini  (Secrets: $CONF_DIR/mailguard.env)
   2. Prüfen:                   mailguard check-config

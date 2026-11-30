@@ -79,29 +79,48 @@ def cmd_run(args) -> int:
     setup_logging(cfg.general.log_level, cfg.general.log_format, cfg.general.log_file,
                   journald=bool(os.environ.get("JOURNAL_STREAM")))
     log = logging.getLogger("mailguard")
-    if not cfg.mailboxes:
-        log.error("Keine Postfächer konfiguriert ([mailbox:<name>]-Abschnitte in %s)", cfg.path)
-        return 2
     from mailguard.collector import Collector
 
-    services = _services(cfg)
-    collector = Collector(services)
+    current: dict = {}
 
     def handle_signal(signum, _frame):
         log.info("Signal %s empfangen – beende", signal.Signals(signum).name)
-        collector.stop_event.set()
+        current["stop"] = True
+        if "collector" in current:
+            current["collector"].stop_event.set()
 
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
-    log.info("mailguard-ai %s startet: %d Postfach/Postfächer, KI-Provider: %s, Dry-Run global: %s",
-             __version__, len(cfg.mailboxes), cfg.llm.provider, "ja" if cfg.general.dry_run else "nein")
-    try:
-        collector.run_forever()
-    finally:
-        collector.stop()
-        services.llm.close()
-        services.db.close()
-    return 0
+
+    def config_is_valid() -> bool:
+        load_env_file(args.env_file, override=True)
+        try:
+            load_config(args.config)
+            return True
+        except ConfigError as exc:
+            for p in exc.problems:
+                log.error("Konfiguration: %s", p)
+            return False
+
+    while True:
+        if not cfg.mailboxes:
+            log.warning("Keine Postfächer konfiguriert – warte auf Änderungen an %s", cfg.path)
+        services = _services(cfg)
+        collector = Collector(services)
+        current["collector"] = collector
+        log.info("mailguard-ai %s startet: %d Postfach/Postfächer, KI-Provider: %s, Dry-Run global: %s",
+                 __version__, len(cfg.mailboxes), cfg.llm.provider, "ja" if cfg.general.dry_run else "nein")
+        try:
+            result = collector.run_forever([args.config, args.env_file], config_is_valid)
+        finally:
+            collector.stop()
+            services.llm.close()
+            services.db.close()
+        if result != "reload" or current.get("stop"):
+            return 0
+        cfg = load_config(args.config)
+        setup_logging(cfg.general.log_level, cfg.general.log_format, cfg.general.log_file,
+                      journald=bool(os.environ.get("JOURNAL_STREAM")))
 
 
 def cmd_check_config(args) -> int:
@@ -642,6 +661,70 @@ def cmd_learn(args) -> int:
     return 0
 
 
+def cmd_web(args) -> int:
+    cfg = _load(args, check_secrets=False)
+    setup_logging(cfg.general.log_level, "text", journald=bool(os.environ.get("JOURNAL_STREAM")))
+    if not cfg.web.enabled:
+        logging.getLogger("mailguard").info("Dashboard ist deaktiviert ([web] enabled = false)")
+        return 0
+    from mailguard.webui import serve
+    serve(args.config, args.env_file, args.listen or cfg.web.listen, args.port or cfg.web.port)
+    return 0
+
+
+def cmd_web_password(args) -> int:
+    import getpass
+
+    from mailguard.webui import hash_password
+    while True:
+        pw = getpass.getpass("Neues Dashboard-Passwort (mind. 8 Zeichen): ")
+        if len(pw) < 8:
+            print("Zu kurz.")
+            continue
+        if getpass.getpass("Wiederholen: ") != pw:
+            print("Stimmt nicht überein.")
+            continue
+        break
+    _set_option(args.config, "web", "password_hash", hash_password(pw))
+    print("Passwort gespeichert. Anmelden unter http://<container-ip>:8080")
+    return 0
+
+
+def cmd_web_setup(args) -> int:
+    """Install and start the dashboard service (root). Safe to run repeatedly."""
+    if os.geteuid() != 0:
+        print("mailguard web-setup muss als root ausgeführt werden", file=sys.stderr)
+        return 1
+    import shutil
+    unit_src = Path(MAILGUARD_HOME) / "systemd" / "mailguard-web.service"
+    if not unit_src.exists():
+        print(f"{unit_src} fehlt – zuerst mailguard update", file=sys.stderr)
+        return 1
+    shutil.copyfile(unit_src, "/etc/systemd/system/mailguard-web.service")
+    # read access to the service log for the "Dienst & Log" page
+    subprocess.call(["usermod", "-a", "-G", "systemd-journal", "mailguard"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.call(["systemctl", "daemon-reload"])
+    subprocess.call(["systemctl", "enable", "--now", "mailguard-web"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.call(["systemctl", "restart", "mailguard-web"])
+    ok("Dienst mailguard-web eingerichtet und gestartet")
+    from mailguard.inifile import IniEditor
+    if not IniEditor.load(args.config).get("web", "password_hash", "") and not args.no_password:
+        if sys.stdin.isatty():
+            # runs as root here: drop to the service user for writing the config like everywhere else
+            subprocess.call([sys.argv[0], "--config", args.config, "--env-file", args.env_file, "web-password"])
+        else:
+            warn("Noch kein Passwort gesetzt: mailguard web-password")
+    port = IniEditor.load(args.config).get("web", "port", "8080") or "8080"
+    try:
+        ip = subprocess.run(["hostname", "-I"], capture_output=True, text=True).stdout.split()[0]
+    except (OSError, IndexError):
+        ip = "<container-ip>"
+    print(f"Dashboard: http://{ip}:{port}")
+    return 0
+
+
 def cmd_config(args) -> int:
     from mailguard.configui import run_ui
     return run_ui(args.config, args.env_file)
@@ -745,6 +828,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--base-url", default="http://127.0.0.1:11434")
     s.set_defaults(func=cmd_local_llm)
 
+    s = sub.add_parser("web", help="Web-Dashboard starten (wird von systemd genutzt)")
+    s.add_argument("--listen")
+    s.add_argument("--port", type=int)
+    s.set_defaults(func=cmd_web)
+    sub.add_parser("web-password", help="Passwort für das Web-Dashboard setzen").set_defaults(func=cmd_web_password)
+    s = sub.add_parser("web-setup", help="Web-Dashboard als Dienst einrichten (root)")
+    s.add_argument("--no-password", action="store_true", help="nicht nach einem Passwort fragen")
+    s.set_defaults(func=cmd_web_setup)
+
     sub.add_parser("version", help="Version anzeigen").set_defaults(func=cmd_version)
     return p
 
@@ -754,7 +846,7 @@ SERVICE_USER = "mailguard"
 
 def _drop_privileges(args) -> None:
     """When called as root, run as the service user so DB/log files keep the right owner."""
-    if os.geteuid() != 0 or args.command in ("update", "version", "config", "local-llm"):
+    if os.geteuid() != 0 or args.command in ("update", "version", "config", "local-llm", "web-setup"):
         return
     import pwd
     try:

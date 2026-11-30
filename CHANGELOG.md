@@ -2,6 +2,9 @@
 
 ## Unveröffentlicht
 
+- Web-Dashboard auf Port 8080 (Dienst `mailguard-web`, Login mit Passwort): Übersicht, Entscheidungen, Lernstand, Reputation, Allow-/Blocklisten, Postfächer und alle Einstellungen bearbeiten, config.ini-Editor, Log. Befehle `mailguard web-setup` und `mailguard web-password`
+- Der Filterdienst lädt geänderte `config.ini`/`mailguard.env` automatisch neu (kein Neustart nötig)
+- `update.sh` läuft aus einer Kopie, damit das Ersetzen des Skripts während des Updates nichts stört
 - `mailguard detect-authserv`: ermittelt die authserv-id des Providers aus empfangenen Mails und trägt sie ein (auch im Menü); `trusted_authserv_id` akzeptiert mehrere IDs
 - `mailguard check-config` bietet an, die veraltete Option `learn_spam_folder` zu entfernen, sobald der Ordner abgearbeitet ist (`--fix` ohne Rückfrage)
 - Lernen aus Korrekturen: Zurückholen aus Spam/Phishing/Verdacht (auch in beliebige Ordner), Löschen und eigenes Einsortieren in den Spam-Ordner werden erkannt. Neuer Bayes-Filter (nur gehashte Wörter) und Absender-Reputation als Prüfungen; Allowlist erst nach drei Korrekturen. Befehle `mailguard learn status|bootstrap|reset`, Abschnitt `[learning]`

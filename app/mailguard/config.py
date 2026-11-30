@@ -113,6 +113,14 @@ class LearningConfig:
 
 
 @dataclass
+class WebConfig:
+    enabled: bool = True
+    listen: str = "0.0.0.0"
+    port: int = 8080
+    password_hash: str = ""  # set with: mailguard web-password
+
+
+@dataclass
 class MailboxConfig:
     name: str
     host: str = ""
@@ -162,6 +170,7 @@ class Config:
     mailboxes: list[MailboxConfig]
     notify: NotifyConfig
     learning: LearningConfig = field(default_factory=LearningConfig)
+    web: WebConfig = field(default_factory=WebConfig)
     path: str = ""
 
     def mailbox(self, name: str) -> MailboxConfig:
@@ -171,8 +180,8 @@ class Config:
         raise KeyError(name)
 
 
-def load_env_file(path: str = DEFAULT_ENV_PATH) -> None:
-    """Load KEY=VALUE lines into os.environ (without overriding existing vars)."""
+def load_env_file(path: str = DEFAULT_ENV_PATH, override: bool = False) -> None:
+    """Load KEY=VALUE lines into os.environ (override=False keeps existing vars)."""
     p = Path(path)
     try:
         lines = p.read_text(encoding="utf-8").splitlines()
@@ -187,7 +196,10 @@ def load_env_file(path: str = DEFAULT_ENV_PATH) -> None:
         if key.startswith("export "):
             key = key[len("export "):].strip()
         from mailguard.inifile import EnvEditor
-        os.environ.setdefault(key, EnvEditor.unquote(value))
+        if override:
+            os.environ[key] = EnvEditor.unquote(value)
+        else:
+            os.environ.setdefault(key, EnvEditor.unquote(value))
 
 
 class _Reader:
@@ -275,6 +287,7 @@ _KNOWN_KEYS = {
     "checks": (set(ChecksConfig.__dataclass_fields__) - {"enabled"}) | set(CHECK_NAMES),
     "notify": set(NotifyConfig.__dataclass_fields__),
     "learning": set(LearningConfig.__dataclass_fields__),
+    "web": set(WebConfig.__dataclass_fields__),
     "mailbox": set(MailboxConfig.__dataclass_fields__) - {"name"},
 }
 
@@ -503,9 +516,17 @@ def load_config(path: str = DEFAULT_CONFIG_PATH, *, check_secrets: bool = True) 
     if learning.autolearn_ham_below >= learning.autolearn_spam_from:
         problems.append("[learning] autolearn_ham_below muss kleiner als autolearn_spam_from sein")
 
+    w = _Reader(cp, "web", problems, unresolved)
+    web = WebConfig(
+        enabled=w.bool("enabled", True),
+        listen=w.str("listen", "0.0.0.0"),
+        port=w.int("port", 8080, minimum=1),
+        password_hash=w.str("password_hash", ""),
+    )
+
     if problems:
         raise ConfigError(problems)
-    return Config(general, scoring, llm, checks, mailboxes, notify, learning, path=path)
+    return Config(general, scoring, llm, checks, mailboxes, notify, learning, web, path=path)
 
 
 def missing_example_keys(config_path: str, example_path: str) -> list[str]:

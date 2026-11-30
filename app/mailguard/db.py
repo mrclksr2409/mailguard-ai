@@ -269,6 +269,36 @@ class Database:
             "output_tokens": llm[3],
         }
 
+    def mailbox_overview(self, days: int = 7) -> dict[str, dict]:
+        """Per mailbox: verdict counts in the last `days` days and the last activity."""
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        out: dict[str, dict] = {}
+        with self._lock:
+            for mailbox, verdict, n in self.conn.execute(
+                    "SELECT mailbox, verdict, COUNT(*) FROM messages WHERE created_at >= ? "
+                    "GROUP BY mailbox, verdict", (cutoff,)):
+                out.setdefault(mailbox, {"verdicts": {}, "last": None})["verdicts"][verdict] = n
+            for mailbox, last in self.conn.execute("SELECT mailbox, MAX(created_at) FROM messages GROUP BY mailbox"):
+                out.setdefault(mailbox, {"verdicts": {}, "last": None})["last"] = last
+        return out
+
+    def messages(self, limit: int = 100, mailbox: str | None = None, verdict: str | None = None,
+                 search: str | None = None) -> list[sqlite3.Row]:
+        sql, params = "SELECT * FROM messages WHERE 1=1", []
+        if mailbox:
+            sql += " AND mailbox=?"
+            params.append(mailbox)
+        if verdict:
+            sql += " AND verdict=?"
+            params.append(verdict)
+        if search:
+            sql += " AND (from_addr LIKE ? OR subject LIKE ?)"
+            params += [f"%{search}%", f"%{search}%"]
+        sql += " ORDER BY id DESC LIMIT ?"
+        params.append(limit)
+        with self._lock:
+            return self.conn.execute(sql, params).fetchall()
+
     def recent(self, limit: int = 20, mailbox: str | None = None) -> list[sqlite3.Row]:
         with self._lock:
             if mailbox:

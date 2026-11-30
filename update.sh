@@ -6,7 +6,8 @@
 # backed up before every update. Private repos: export GITHUB_TOKEN=... first.
 set -Eeuo pipefail
 
-MG_HOME="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# MG_HOME is passed on when re-running from the private copy (see below)
+MG_HOME="${MG_HOME_COPY:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 MG_USER=mailguard
 DATA_DIR=/var/lib/mailguard
 LOG_FILE=/var/log/mailguard-update.log
@@ -24,6 +25,14 @@ msg_err()  { printf "\r\033[K  %s✗%s %s\n" "$RD" "$CL" "$1" >&2; }
 run()      { "$@" >>"$LOG_FILE" 2>&1; }
 
 [[ $EUID -eq 0 ]] || { msg_err "Bitte als root ausführen"; exit 1; }
+
+# git replaces this very file during the update - run from a private copy
+if [[ -z "${MG_UPDATE_COPY:-}" ]]; then
+  COPY=$(mktemp /tmp/mailguard-update.XXXXXX.sh)
+  cp "${BASH_SOURCE[0]}" "$COPY"
+  MG_UPDATE_COPY="$COPY" MG_HOME_COPY="$MG_HOME" exec bash "$COPY" "$@"
+fi
+trap 'rm -f "$MG_UPDATE_COPY"' EXIT
 cd "$MG_HOME"
 : >"$LOG_FILE"
 
@@ -119,6 +128,9 @@ if ! cmp -s "$MG_HOME/systemd/mailguard.service" /etc/systemd/system/mailguard.s
   install -m 644 "$MG_HOME/systemd/mailguard.service" /etc/systemd/system/mailguard.service
   run systemctl daemon-reload
   msg_ok "systemd-Unit aktualisiert"
+fi
+if [[ -f "$MG_HOME/systemd/mailguard-web.service" ]]; then
+  run "$MG_HOME/venv/bin/mailguard" web-setup --no-password || msg_warn "Web-Dashboard konnte nicht eingerichtet werden"
 fi
 
 trap - ERR

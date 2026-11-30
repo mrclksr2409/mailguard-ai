@@ -147,6 +147,26 @@ def suggest_imap_host(username: str) -> str:
     return PROVIDER_HOSTS.get(domain, f"imap.{domain}" if domain else "")
 
 
+def validate_state(ini: IniEditor, env: EnvEditor, check_secrets: bool = True):
+    """Load the given INI/ENV state as if it were saved. Raises ConfigError."""
+    fd, tmp = tempfile.mkstemp(prefix="mailguard-check-", suffix=".ini")
+    saved_env = {}
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(ini.text())
+        for key, value in env.items().items():
+            saved_env[key] = os.environ.get(key)
+            os.environ[key] = value
+        return load_config(tmp, check_secrets=check_secrets)
+    finally:
+        os.unlink(tmp)
+        for key, old in saved_env.items():
+            if old is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old
+
+
 class ConfigUI:
     def __init__(self, ui, config_path: str = DEFAULT_CONFIG_PATH, env_path: str = DEFAULT_ENV_PATH,
                  example_path: str | None = None):
@@ -870,22 +890,7 @@ class ConfigUI:
 
     def build_config(self, check_secrets: bool = True):
         """Validate the in-memory state as if it were saved."""
-        fd, tmp = tempfile.mkstemp(prefix="mailguard-check-", suffix=".ini")
-        saved_env = {}
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(self.ini.text())
-            for key, value in self.env.items().items():
-                saved_env[key] = os.environ.get(key)
-                os.environ[key] = value
-            return load_config(tmp, check_secrets=check_secrets)
-        finally:
-            os.unlink(tmp)
-            for key, old in saved_env.items():
-                if old is None:
-                    os.environ.pop(key, None)
-                else:
-                    os.environ[key] = old
+        return validate_state(self.ini, self.env, check_secrets)
 
     def validate_interactive(self) -> bool:
         try:

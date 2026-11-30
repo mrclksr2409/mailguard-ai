@@ -349,6 +349,36 @@ headers = 0.5
 
 ---
 
+## Web-Dashboard
+
+Im Browser unter `http://<container-ip>:8080`:
+
+- **Übersicht:** Status des Filterdienstes, KI-Anbieter, alle Postfächer mit Zahlen der letzten
+  7 Tage, Lernstand und die letzten Entscheidungen
+- **Entscheidungen:** filterbar nach Postfach, Ergebnis, Absender/Betreff – Begründung per Klick
+- **Lernen & Listen:** Bayes-Stand, Absender-Reputation (einzeln zurücksetzbar), Allow-/Blocklist
+  pflegen
+- **Postfächer:** anlegen, bearbeiten, entfernen, Verbindung testen
+- **Einstellungen:** alle Abschnitte als Formular, inklusive „KI testen“; dazu ein Editor für die
+  komplette `config.ini`
+- **Dienst & Log:** Status der Dienste und die letzten Log-Zeilen
+
+Jede Änderung wird vor dem Speichern geprüft. Der Filterdienst übernimmt Änderungen an
+`config.ini` und `mailguard.env` automatisch nach wenigen Sekunden – ein Neustart ist nicht nötig
+(das gilt auch für Änderungen von Hand). Passwörter und API-Keys werden nie angezeigt, nur neu gesetzt.
+
+Einrichten bzw. Passwort setzen (im Container):
+
+```bash
+mailguard web-setup       # Dienst mailguard-web einrichten (fragt nach dem Passwort)
+mailguard web-password    # Passwort ändern
+```
+
+> Das Dashboard spricht unverschlüsseltes HTTP und ist für das lokale Netz gedacht. Nicht ins
+> Internet freigeben. Abschalten: `[web] enabled = false` oder `systemctl disable --now mailguard-web`.
+
+---
+
 ## Betrieb und CLI
 
 ```bash
@@ -359,6 +389,7 @@ journalctl -u mailguard -f            # Live-Log mit jeder Entscheidung
 | Befehl | Zweck |
 |---|---|
 | `mailguard-config` | Konfigurationsmenü (auch: `mailguard config`) |
+| `mailguard web-setup` / `web-password` | Web-Dashboard einrichten / Passwort setzen |
 | `mailguard check-config` | Config prüfen, IMAP-Login, DNS und KI-Verbindung testen (`--notify`: Testbenachrichtigung, `--fix`: veraltete Optionen entfernen) |
 | `mailguard detect-authserv [postfach]` | authserv-id des Providers aus empfangenen Mails ermitteln und eintragen |
 | `mailguard test <datei.eml>` | eine Mail offline bewerten und Begründung ausgeben (`--no-llm`, `--force-llm`, `--json`) |

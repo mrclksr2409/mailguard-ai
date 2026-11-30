@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import ssl
 import threading
 import time
@@ -503,6 +504,13 @@ class MailboxWorker(threading.Thread):
         self._legacy_done = True
 
 
+def _mtime(path: str) -> float:
+    try:
+        return os.stat(path).st_mtime
+    except OSError:
+        return 0.0
+
+
 def _parse_ts(value: str) -> float | None:
     from datetime import datetime, timezone
     try:
@@ -528,10 +536,20 @@ class Collector:
             w.start()
             self.workers.append(w)
 
-    def run_forever(self) -> None:
+    def run_forever(self, watch_files: list[str] | None = None, is_valid=None, poll: float = 10.0) -> str:
+        """Run until stopped. Returns "reload" if a watched file changed and is_valid() agrees."""
         self.start()
         last_cleanup = 0.0
+        mtimes = {p: _mtime(p) for p in watch_files or []}
         while not self.stop_event.is_set():
+            changed = [p for p in mtimes if _mtime(p) != mtimes[p]]
+            if changed:
+                for p in changed:
+                    mtimes[p] = _mtime(p)
+                if is_valid is None or is_valid():
+                    log.info("Konfiguration geändert (%s) – lade neu", ", ".join(changed))
+                    return "reload"
+                log.error("Konfiguration geändert, aber fehlerhaft – bisherige Einstellungen bleiben aktiv")
             if time.monotonic() - last_cleanup > 24 * 3600:
                 try:
                     removed = self.s.db.cleanup(self.s.config.general.retention_days)
@@ -542,7 +560,8 @@ class Collector:
                 except Exception as exc:
                     log.warning("Aufräumen fehlgeschlagen: %s", exc)
                 last_cleanup = time.monotonic()
-            self.stop_event.wait(60)
+            self.stop_event.wait(poll)
+        return "stop"
 
     def stop(self, timeout: float = 20.0) -> None:
         self.stop_event.set()
