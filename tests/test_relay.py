@@ -828,6 +828,34 @@ def test_forward_as_attachment_relabels_original(runtime, rdb, trusted_forwarder
     assert len(rdb.messages(limit=10)) == 1          # the learn mail is no decision of its own
 
 
+def test_several_mails_attached_to_one_forward(runtime, rdb, trusted_forwarder, caplog):
+    from mailguard.learning import Learner
+    rt = runtime()
+    second = [("From", "Bob <bob@example.net>"), ("To", "chef@firma.de"), ("Subject", "Angebot"),
+              ("Message-ID", "<m2@example.net>"), ("Date", "Mon, 30 Nov 2026 11:00:00 +0100")]
+    run_session(rt, ["chef@firma.de"], HAM_HEADERS)
+    run_session(rt, ["chef@firma.de"], second)
+    # a third attachment that itself carries a forwarded mail: only the outer one counts
+    nested_h, nested_b = _attached(SPAM_HEADERS)
+    nested_h = [(k, v.replace("XYZ", "INNER")) for k, v in nested_h]
+    nested_b = nested_b.replace(b"XYZ", b"INNER")
+    third = "\r\n".join(f"{k}: {v}" for k, v in [("From", "Carl <carl@example.com>"), ("Subject", "Fwd"),
+                                                   ("Message-ID", "<m3@example.com>")] + nested_h[4:]).encode()
+    parts = [("\r\n".join(f"{k}: {v}" for k, v in h).encode() + b"\r\n\r\nHallo\r\n")
+             for h in (HAM_HEADERS, second)] + [third + b"\r\n\r\n" + nested_b]
+    body = b"--XYZ\r\nContent-Type: text/plain\r\n\r\nSiehe Anhang\r\n" + b"".join(
+        b"--XYZ\r\nContent-Type: message/rfc822\r\n\r\n" + p + b"\r\n" for p in parts) + b"--XYZ--\r\n"
+    headers, _ = _attached(HAM_HEADERS)
+    with caplog.at_level("INFO", logger="mailguard.relay"):
+        _, res, _ = run_session(rt, ["spam@mx.firma.de"], headers, body=body, mail_from="chef@firma.de")
+    assert res.reply == "discard"
+    learner = Learner(rdb)
+    assert learner.item("relay:firma.de", "<m1@example.org>").state == "spam"
+    assert learner.item("relay:firma.de", "<m2@example.net>").state == "spam"
+    line = [r.getMessage() for r in caplog.records if "Lern-Mail" in r.getMessage()][-1]
+    assert "3 von 3 Mails" in line and "spam@bad.example" not in line
+
+
 def test_inline_forward_matches_by_sender_and_subject(runtime, rdb, trusted_forwarder):
     from mailguard.learning import Learner
     rt = runtime()

@@ -5,7 +5,8 @@ addresses. They live under the relay hostname (not the user's domain), so the
 mailbox provider routes them via DNS to us instead of delivering locally.
 
 * Forwarded as attachment (message/rfc822): exact – the original Message-ID
-  finds the relay decision and its stored word hashes.
+  finds the relay decision and its stored word hashes. Several mails can be
+  attached to one forward; each is learned.
 * Forwarded inline: the original sender and subject are read from the quoted
   header block and matched against recent relay decisions.
 
@@ -72,17 +73,41 @@ def sender_allowed(relay, domains: list[str], msg, envelope_from: str, state: di
     return False, f"Absender {sender} nicht bestätigt (weder DMARC, SPF noch DKIM pass)"
 
 
+MAX_ATTACHED = 100   # mails per learn mail – more is surely a mistake
+
+
+def _rfc822_parts(part):
+    """Attached mails of the forward itself – not the mails quoted inside those attachments."""
+    if part.get_content_type() == "message/rfc822":
+        yield part
+        return
+    if part.is_multipart():
+        for sub in part.get_payload() or []:
+            yield from _rfc822_parts(sub)
+
+
+def find_originals(msg) -> list[Original]:
+    """All forwarded mails: every message/rfc822 attachment, else the one quoted inline."""
+    out: list[Original] = []
+    for part in _rfc822_parts(msg.msg):
+        payload = part.get_payload()
+        inner = payload[0] if isinstance(payload, list) and payload else None
+        if inner is None:
+            continue
+        om = parse_message(inner.as_bytes(policy=email.policy.SMTP))
+        out.append(Original(msg=om, message_id=om.message_id, from_addr=om.from_addr, subject=om.subject))
+        if len(out) >= MAX_ATTACHED:
+            break
+    return out or [_inline_original(msg)]
+
+
 def find_original(msg) -> Original:
-    """The forwarded mail: attached as message/rfc822, else the quoted header block."""
-    for part in msg.msg.walk():
-        if part.get_content_type() == "message/rfc822":
-            payload = part.get_payload()
-            inner = payload[0] if isinstance(payload, list) and payload else None
-            if inner is None:
-                continue
-            raw = inner.as_bytes(policy=email.policy.SMTP)
-            om = parse_message(raw)
-            return Original(msg=om, message_id=om.message_id, from_addr=om.from_addr, subject=om.subject)
+    """The (first) forwarded mail."""
+    return find_originals(msg)[0]
+
+
+def _inline_original(msg) -> Original:
+    """Sender and subject from the quoted header block of an inline forward."""
     text = msg.body_text or ""
     mark = _FWD_MARK.search(text)
     block = text[mark.start():] if mark else text
@@ -110,16 +135,34 @@ def handle(rt, msg, envelope_from: str, labels: list[str], state: dict) -> str:
     learner: Learner | None = rt.services.learner
     if learner is None:
         return "nicht gelernt: Lernen ist ausgeschaltet ([learning])"
-    orig = find_original(msg)
+    originals = find_originals(msg)
+    results = [_learn_one(rt, learner, msg, orig, label) for orig in originals]
+    if len(results) == 1:
+        r = results[0]
+        if r is None:
+            return ("nicht gelernt: Original nicht erkannt – bitte als Anlage weiterleiten "
+                    "(„Als Anhang weiterleiten“)")
+        address, how, extra = r
+        return f"gelernt als {LABELS[label]}: {address} ({how}, {why}){extra}"
+    done = [r for r in results if r is not None]
+    out = f"gelernt als {LABELS[label]}: {len(done)} von {len(results)} Mails ({why})"
+    if done:
+        out += ": " + "; ".join(f"{a} ({h}){x}" for a, h, x in done)
+    if len(done) < len(results):
+        out += f" – {len(results) - len(done)} nicht erkannt"
+    return out
+
+
+def _learn_one(rt, learner, msg, orig: Original, label: str) -> tuple[str, str, str] | None:
+    """Learn one forwarded mail: (address, how, extra), or None if it cannot be identified."""
     row = rt.services.db.find_relay_message(message_id=orig.message_id, from_addr=orig.from_addr,
                                             subject=orig.subject)
     item = learner.item(row["mailbox"], row["message_id"] or "") if row is not None else None
     mailbox = row["mailbox"] if row is not None else f"relay:{msg.from_domain}"
     address = (row["from_addr"] if row is not None else "") or orig.from_addr
     if item is None and orig.msg is None and not address:
-        return ("nicht gelernt: Original nicht erkannt – bitte als Anlage weiterleiten "
-                "(„Als Anhang weiterleiten“)")
+        return None
     res = learner.feedback(mailbox, label, item=item, msg=orig.msg, address=address)
     how = "Original-Bewertung" if item else ("angehängte Mail" if orig.msg is not None else "nur Absender")
     extra = " – Absender auf die Allowlist gesetzt" if res.get("allowlisted") else ""
-    return f"gelernt als {LABELS[label]}: {address or '?'} ({how}, {why}){extra}"
+    return address or "?", how, extra

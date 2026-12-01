@@ -563,7 +563,7 @@ ohne Zugangsdaten pro Postfach:
   (z. B. `spam@mailguard.meine-domain.de`). Sie liegen absichtlich unter dem `hostname` und nicht
   unter der eigenen Domain: Der Mailanbieter kennt sie nicht und schickt sie über DNS (A-Record) an
   mailguard, statt sie selbst zuzustellen. Am besten **„als Anhang weiterleiten“** – dann findet
-  mailguard die Original-Bewertung exakt. Bei normaler Weiterleitung sucht er die Mail über Absender
+  mailguard die Original-Bewertung exakt. Mehrere Mails auf einmal als Anhänge gehen auch; jede wird gelernt. Bei normaler Weiterleitung sucht er die Mail über Absender
   und Betreff unter den Entscheidungen der letzten 30 Tage. Lernen dürfen nur Absender der
   Relay-Domains (zusätzlich `learn_senders`), deren Mail DMARC, SPF oder DKIM besteht. Lern-Mails
   werden nie zugestellt; das Ergebnis steht im Log (`journalctl -u mailguard-relay | grep Lern-Mail`).
