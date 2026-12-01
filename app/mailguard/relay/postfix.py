@@ -208,6 +208,8 @@ def apply(cfg, postfix_dir: str = POSTFIX_DIR, run: Runner = _run, reload: bool 
     current_values = r.stdout.splitlines() if r.returncode == 0 else []
     current = dict(zip(plan.main.keys(), current_values)) if len(current_values) == len(plan.main) else {}
     updates = [f"{k}={v}" for k, v in plan.main.items() if current.get(k) != v]
+    # Postfix only binds its listeners at start: a reload keeps the old interfaces
+    needs_restart = any(u.split("=", 1)[0] in RESTART_PARAMS for u in updates)
     if updates:
         r = run(["postconf", "-c", postfix_dir, "-e", *updates])
         if r.returncode != 0:
@@ -238,7 +240,7 @@ def apply(cfg, postfix_dir: str = POSTFIX_DIR, run: Runner = _run, reload: bool 
         r = run(["postfix", "-c", postfix_dir, "check"])
         if r.returncode != 0:
             raise RuntimeError(f"postfix check: {(r.stderr or r.stdout).strip()}")
-        restart_postfix(run)
+        restart_postfix(run, full=needs_restart)
     return changes
 
 
@@ -246,13 +248,20 @@ def _has_systemd() -> bool:
     return os.path.isdir("/run/systemd/system") and shutil.which("systemctl") is not None
 
 
-def restart_postfix(run: Runner = _run) -> None:
+# main.cf parameters that only take effect on a full restart, not on "postfix reload"
+RESTART_PARAMS = {"inet_interfaces", "inet_protocols"}
+
+
+def restart_postfix(run: Runner = _run, full: bool = False) -> None:
     if _has_systemd():
         run(["systemctl", "enable", "postfix"])
         state = run(["systemctl", "is-active", "postfix"]).stdout.strip()
-        r = run(["systemctl", "reload" if state == "active" else "restart", "postfix"])
+        r = run(["systemctl", "reload" if state == "active" and not full else "restart", "postfix"])
     else:
         running = run(["postfix", "status"]).returncode == 0
+        if running and full:
+            run(["postfix", "stop"])
+            running = False
         r = run(["postfix", "reload" if running else "start"])
     if r.returncode != 0:
         raise RuntimeError(f"Postfix (neu) starten fehlgeschlagen: {(r.stderr or r.stdout).strip()}")

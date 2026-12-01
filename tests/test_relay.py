@@ -607,6 +607,26 @@ def test_postfix_apply_is_idempotent(rcfg, tmp_path):
     assert postfix.apply(rcfg, str(tmp_path), run=fake_run, reload=False) == []
 
 
+def test_restart_postfix_full_restart_for_listener_changes(monkeypatch):
+    class R:
+        def __init__(self, out=""):
+            self.stdout, self.stderr, self.returncode = out, "", 0
+
+    calls = []
+
+    def fake_run(args, **kw):
+        calls.append(args)
+        return R("active\n" if args[:2] == ["systemctl", "is-active"] else "")
+
+    monkeypatch.setattr(postfix, "_has_systemd", lambda: True)
+    postfix.restart_postfix(fake_run)
+    assert ["systemctl", "reload", "postfix"] in calls
+    calls.clear()
+    # inet_interfaces only changes on restart – a reload would keep listening on 127.0.0.1
+    postfix.restart_postfix(fake_run, full=True)
+    assert ["systemctl", "restart", "postfix"] in calls and ["systemctl", "reload", "postfix"] not in calls
+
+
 # --- IMAP worker: relayed mail is not evaluated twice ---------------------------------------------
 
 def test_collector_skips_relayed_mail(rcfg, rdb, dns):
