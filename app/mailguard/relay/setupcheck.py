@@ -235,6 +235,11 @@ def step_dnsbl(cfg, my_ip: str | None) -> Step:
         st.fix.append("Eigenen DNS-Resolver einrichten – sonst verweigert Spamhaus die Abfragen und "
                       "die Blocklisten wirken nicht:")
         st.records.append("mailguard relay setup-dns")
+    if cfg.relay.enabled and systemctl_active("mailguard-resolv-guard.path") != "active":
+        st.add(None, "Kein Wächter für /etc/resolv.conf aktiv – ein DHCP-Client oder Proxmox kann den lokalen "
+                     "Resolver jederzeit wieder austragen")
+        st.fix.append("Wächter einrichten (hält 127.0.0.1 in /etc/resolv.conf fest, stellt DHCP-Clients ruhig):")
+        st.records.append("mailguard relay setup-dns")
     if not my_ip:
         return st
     if any(f.ok is not True for f in resolver):

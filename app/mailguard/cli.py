@@ -757,7 +757,7 @@ def cmd_relay(args) -> int:
     if action == "setup":
         return _relay_setup(args)
     if action == "setup-dns":
-        return _relay_setup_dns()
+        return _relay_setup_dns(guard=getattr(args, "guard", False))
     if action == "cert":
         return _relay_cert(args)
     # missing secrets of unrelated mailboxes must not stop the relay configuration
@@ -957,13 +957,24 @@ def _relay_setup(args) -> int:
     return 0
 
 
-def _relay_setup_dns() -> int:
+GUARD_UNITS = ["mailguard-resolv-guard.service", "mailguard-resolv-guard.path"]
+
+
+def _relay_setup_dns(guard: bool = False) -> int:
+    """guard=True: called by mailguard-resolv-guard.path when /etc/resolv.conf changed."""
     from mailguard.relay.resolver import setup_local_resolver
-    print("  Eigenen DNS-Resolver einrichten (unbound, für Spamhaus-Abfragen)…")
-    findings = setup_local_resolver()
+    if not guard:
+        print("  Eigenen DNS-Resolver einrichten (unbound, für Spamhaus-Abfragen)…")
+    findings = setup_local_resolver(install=not guard)
     for f in findings:
         _finding(f)
-    return 1 if any(f.ok is False for f in findings) else 0
+    failed = any(f.ok is False for f in findings)
+    if not guard and not failed and Path(MAILGUARD_HOME, "systemd", GUARD_UNITS[1]).exists():
+        _install_units(GUARD_UNITS)
+        subprocess.call(["systemctl", "enable", "--now", GUARD_UNITS[1]],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        ok("Wächter aktiv: wird /etc/resolv.conf überschrieben, stellt mailguard sie wieder auf 127.0.0.1")
+    return 1 if failed else 0
 
 
 def _relay_cert(args) -> int:
@@ -1148,7 +1159,8 @@ def build_parser() -> argparse.ArgumentParser:
     rsub = s.add_subparsers(dest="action", required=True, metavar="<aktion>")
     rsub.add_parser("run", help="Relay-Dienst starten (wird von systemd genutzt)")
     rsub.add_parser("setup", help="Postfix und Dienste installieren (root)")
-    rsub.add_parser("setup-dns", help="eigenen DNS-Resolver (unbound) für Spamhaus einrichten (root)")
+    rdns = rsub.add_parser("setup-dns", help="eigenen DNS-Resolver (unbound) für Spamhaus einrichten (root)")
+    rdns.add_argument("--guard", action="store_true", help=argparse.SUPPRESS)
     ra = rsub.add_parser("apply", help="Postfix-Konfiguration aus config.ini erzeugen (root)")
     ra.add_argument("-q", "--quiet", action="store_true")
     rc = rsub.add_parser("cert", help="Let's-Encrypt-Zertifikat für hostname holen (root, Port 80)")

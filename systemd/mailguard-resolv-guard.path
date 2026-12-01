@@ -1,0 +1,9 @@
+[Unit]
+Description=mailguard-ai – lokalen DNS-Resolver in /etc/resolv.conf festhalten
+
+[Path]
+PathChanged=/etc/resolv.conf
+Unit=mailguard-resolv-guard.service
+
+[Install]
+WantedBy=multi-user.target

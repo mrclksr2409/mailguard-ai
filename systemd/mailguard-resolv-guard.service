@@ -1,0 +1,8 @@
+[Unit]
+Description=mailguard-ai – /etc/resolv.conf wieder auf den lokalen Resolver (unbound) setzen
+Documentation=https://github.com/mrclksr2409/mailguard-ai
+After=unbound.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/mailguard/venv/bin/mailguard relay setup-dns --guard

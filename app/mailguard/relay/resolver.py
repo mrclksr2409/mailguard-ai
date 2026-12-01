@@ -83,18 +83,23 @@ def _run(args: list[str], **kw) -> subprocess.CompletedProcess:
 
 def setup_local_resolver(run: Runner = _run, resolv_conf: str = RESOLV_CONF, pve_ignore: str = PVE_IGNORE,
                          status: Callable[..., tuple[bool | None, str]] = spamhaus_status,
-                         wait: float = 15.0) -> list[Finding]:
-    """Install unbound and point the system at it – but only once it demonstrably works."""
+                         wait: float = 15.0, install: bool = True) -> list[Finding]:
+    """Install unbound and point the system at it – but only once it demonstrably works.
+    install=False (the resolv.conf guard): never install anything, only repair resolv.conf."""
     out: list[Finding] = []
+    etc = os.path.dirname(resolv_conf) or "/"
     if system_nameservers(resolv_conf) == ["127.0.0.1"] and status(["127.0.0.1"])[0]:
-        return [Finding(True, "Lokaler DNS-Resolver aktiv, Spamhaus-Abfragen funktionieren")]
+        return [Finding(True, "Lokaler DNS-Resolver aktiv, Spamhaus-Abfragen funktionieren"), *pin_dhcp(etc)]
     if not shutil.which("unbound"):
+        if not install:
+            return [Finding(None, "unbound ist nicht installiert – resolv.conf bleibt unverändert")]
         r = run(["apt-get", "install", "-y", "-q", "unbound"],
                 env=dict(os.environ, DEBIAN_FRONTEND="noninteractive"))
         if r.returncode != 0:
             return [Finding(False, f"unbound konnte nicht installiert werden: {(r.stderr or r.stdout).strip()[-300:]}")]
-    run(["systemctl", "enable", "unbound"])
-    run(["systemctl", "restart", "unbound"])
+    if install:
+        run(["systemctl", "enable", "unbound"])
+        run(["systemctl", "restart", "unbound"])
     deadline = time.monotonic() + wait
     ok, text = status(["127.0.0.1"])
     while not ok and time.monotonic() < deadline:
@@ -115,8 +120,14 @@ def setup_local_resolver(run: Runner = _run, resolv_conf: str = RESOLV_CONF, pve
     except OSError:
         old = ""
     keep = [line for line in old.splitlines() if line.strip().startswith(("search", "domain", "options"))]
+    overwritten = bool(old) and not old.startswith(MARKER) and os.path.exists(resolv_conf + ".mailguard-bak")
     if old and not old.startswith(MARKER):
         shutil.copyfile(resolv_conf, resolv_conf + ".mailguard-bak")
+    if overwritten:
+        was = ", ".join(line.split()[1] for line in old.splitlines()
+                        if line.strip().startswith("nameserver") and len(line.split()) > 1) or "?"
+        out.append(Finding(None, f"{resolv_conf} war von außen überschrieben worden (nameserver {was}) – "
+                                 "wird wieder auf 127.0.0.1 gesetzt"))
     with open(resolv_conf, "w", encoding="utf-8") as fh:
         fh.write("\n".join([MARKER, "nameserver 127.0.0.1", *keep]) + "\n")
     try:
@@ -124,6 +135,47 @@ def setup_local_resolver(run: Runner = _run, resolv_conf: str = RESOLV_CONF, pve
     except OSError:
         pass
     out.append(Finding(True, f"{resolv_conf} zeigt auf 127.0.0.1 (Sicherung: {resolv_conf}.mailguard-bak)"))
+    out += pin_dhcp(etc)
     # Postfix daemons read resolv.conf at start
     run(["systemctl", "try-restart", "postfix"])
+    return out
+
+
+DHCLIENT_HOOK = "dhcp/dhclient-enter-hooks.d/zz-mailguard-resolv"
+DHCLIENT_HOOK_TEXT = (f"{MARKER}\n# dhclient soll /etc/resolv.conf nicht überschreiben – sonst geht der lokale\n"
+                      "# Resolver bei jeder DHCP-Erneuerung verloren und Spamhaus verweigert die Abfragen.\n"
+                      "make_resolv_conf() { :; }\n")
+DHCPCD_LINE = "nohook resolv.conf"
+
+
+def pin_dhcp(etc: str = "/etc") -> list[Finding]:
+    """Stop DHCP clients from rewriting resolv.conf with the router's DNS server (idempotent)."""
+    out: list[Finding] = []
+    if os.path.isdir(os.path.join(etc, "dhcp")):
+        hook = os.path.join(etc, DHCLIENT_HOOK)
+        try:
+            with open(hook, encoding="utf-8") as fh:
+                current = fh.read()
+        except OSError:
+            current = ""
+        if current != DHCLIENT_HOOK_TEXT:
+            try:
+                os.makedirs(os.path.dirname(hook), exist_ok=True)
+                with open(hook, "w", encoding="utf-8") as fh:
+                    fh.write(DHCLIENT_HOOK_TEXT)
+                out.append(Finding(True, "dhclient überschreibt resolv.conf nicht mehr "
+                                         f"({hook})"))
+            except OSError as exc:
+                out.append(Finding(None, f"dhclient-Hook konnte nicht angelegt werden: {exc}"))
+    dhcpcd = os.path.join(etc, "dhcpcd.conf")
+    if os.path.isfile(dhcpcd):
+        try:
+            with open(dhcpcd, encoding="utf-8") as fh:
+                text = fh.read()
+            if not any(line.strip() == DHCPCD_LINE for line in text.splitlines()):
+                with open(dhcpcd, "a", encoding="utf-8") as fh:
+                    fh.write(("" if text.endswith("\n") or not text else "\n") + f"{MARKER}\n{DHCPCD_LINE}\n")
+                out.append(Finding(True, f"dhcpcd überschreibt resolv.conf nicht mehr ({dhcpcd})"))
+        except OSError as exc:
+            out.append(Finding(None, f"{dhcpcd} konnte nicht angepasst werden: {exc}"))
     return out

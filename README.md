@@ -650,6 +650,7 @@ Tag statt `main` verwenden.
 | IMAP-Login schlägt fehl | Host/Port/Benutzer prüfen; bei Microsoft 365 muss IMAP mit Basic-Auth erlaubt sein |
 | Ordner `INBOX` existiert nicht | `check-config` listet die vorhandenen Ordnernamen – exakt so in `watch_folders` übernehmen |
 | Spamhaus-Warnung „verweigert die Abfrage“ / `listed … as 127.255.255.x` im Postfix-Log | Spamhaus blockt öffentliche Resolver (1.1.1.1, 8.8.8.8, 9.9.9.9, oft auch Router/Provider). `mailguard relay setup-dns` richtet unbound ein; sonst Spamhaus aus `dnsbl_lists` entfernen |
+| Resolver „springt zurück“: in `/etc/resolv.conf` steht wieder der Router | Ein DHCP-Client (dhclient/dhcpcd) schreibt die Datei bei jeder Lease-Erneuerung neu. `mailguard relay setup-dns` stellt dhclient/dhcpcd ruhig und richtet den Wächter `mailguard-resolv-guard.path` ein, der 127.0.0.1 sofort wieder einträgt (Log: `journalctl -u mailguard-resolv-guard`) |
 | Keywords werden nicht gesetzt | manche Server erlauben keine eigenen Keywords – `set_flags = false` |
 | Viele Fehlalarme | im Dry-Run mit `mailguard recent -v` die Begründungen ansehen, Gewichte unter `[weights]` anpassen, `trusted_authserv_id` setzen |
 | KI-Antworten werden verworfen | Modell zu klein oder ohne JSON-Modus; anderes Modell wählen oder `max_output_tokens` erhöhen |

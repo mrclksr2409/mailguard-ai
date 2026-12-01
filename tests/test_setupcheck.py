@@ -28,7 +28,8 @@ DNS = {
 
 @pytest.fixture
 def world(monkeypatch):
-    state = {"dns": dict(DNS), "units": {"postfix": "active", "mailguard-relay": "active"},
+    state = {"dns": dict(DNS), "units": {"postfix": "active", "mailguard-relay": "active",
+                                        "mailguard-resolv-guard.path": "active"},
              "open": {("192.168.1.50", 25), (PUBLIC_IP, 25)}, "zen": ["127.0.0.10"], "spf": "pass"}
     monkeypatch.setattr(setupcheck, "postfix_installed", lambda: True)
     monkeypatch.setattr(setupcheck, "systemctl_active", lambda u: state["units"].get(u, "inactive"))

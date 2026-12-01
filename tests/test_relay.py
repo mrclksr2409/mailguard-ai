@@ -737,6 +737,44 @@ def test_setup_local_resolver_switches_only_when_unbound_works(tmp_path, monkeyp
     assert res[0].ok is True and calls == []
 
 
+def test_resolv_conf_guard_repairs_dhcp_overwrite(tmp_path, monkeypatch):
+    """A DHCP client put the router back into resolv.conf: the guard restores 127.0.0.1 and
+    silences dhclient/dhcpcd – without installing or restarting anything."""
+    from mailguard.relay import resolver
+    monkeypatch.setattr(resolver.shutil, "which", lambda name: "/usr/sbin/unbound")
+    (tmp_path / "dhcp").mkdir()
+    (tmp_path / "dhcpcd.conf").write_text("hostname\noption rapid_commit\n")
+    conf = tmp_path / "resolv.conf"
+    conf.write_text("nameserver 192.168.1.1\n")
+    calls = []
+
+    class R:
+        returncode, stdout, stderr = 0, "", ""
+
+    def run(args, **kw):
+        calls.append(args)
+        return R()
+
+    ok = lambda ns=None: (True, "ok")  # noqa: E731
+    resolver.setup_local_resolver(run, str(conf), str(tmp_path / "pve"), status=ok, wait=0)
+    hook = tmp_path / resolver.DHCLIENT_HOOK
+    assert "make_resolv_conf() { :; }" in hook.read_text()
+    assert (tmp_path / "dhcpcd.conf").read_text().count("nohook resolv.conf") == 1
+    # later the router sneaks back in (e.g. a DHCP renewal) – the guard runs
+    conf.write_text("domain lan\nnameserver 192.168.111.254\n")
+    calls.clear()
+    res = resolver.setup_local_resolver(run, str(conf), str(tmp_path / "pve"), status=ok, wait=0, install=False)
+    assert conf.read_text().splitlines()[1:] == ["nameserver 127.0.0.1", "domain lan"]
+    assert any("von außen überschrieben" in f.text and "192.168.111.254" in f.text for f in res)
+    assert calls == [["systemctl", "try-restart", "postfix"]]    # no apt-get, no unbound restart
+    assert (tmp_path / "dhcpcd.conf").read_text().count("nohook resolv.conf") == 1    # idempotent
+    # guard without unbound: leaves everything alone
+    monkeypatch.setattr(resolver.shutil, "which", lambda name: None)
+    conf.write_text("nameserver 192.168.111.254\n")
+    res = resolver.setup_local_resolver(run, str(conf), str(tmp_path / "pve"), status=ok, wait=0, install=False)
+    assert conf.read_text() == "nameserver 192.168.111.254\n" and res[0].ok is None
+
+
 # --- learning by forwarding (spam@ / kein-spam@<hostname>) ----------------------------------------
 
 def _attached(original_headers, body=b"Hallo\r\n") -> tuple[list, bytes]:
