@@ -33,13 +33,25 @@ class Plan:
     notes: list[str] = field(default_factory=list)
 
 
+def _exists(path: Path) -> bool:
+    """exists() that raises PermissionError instead of guessing – certificate folders are root-only."""
+    try:
+        path.stat()
+        return True
+    except PermissionError:
+        raise
+    except OSError:
+        return False
+
+
 def tls_files(relay) -> tuple[str, str]:
+    """Certificate for Postfix. Raises PermissionError when not run as root and the folder is root-only."""
     if relay.tls_cert_file:
         return relay.tls_cert_file, relay.tls_key_file
     le = Path("/etc/letsencrypt/live") / relay.hostname
-    if relay.hostname and (le / "fullchain.pem").exists():
+    if relay.hostname and _exists(le / "fullchain.pem"):
         return str(le / "fullchain.pem"), str(le / "privkey.pem")
-    if Path(SNAKEOIL[0]).exists() and Path(SNAKEOIL[1]).exists():
+    if _exists(Path(SNAKEOIL[0])) and _exists(Path(SNAKEOIL[1])):
         return SNAKEOIL
     return "", ""
 

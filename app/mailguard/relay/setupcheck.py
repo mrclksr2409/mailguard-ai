@@ -260,7 +260,14 @@ def step_dnsbl(cfg, my_ip: str | None) -> Step:
 
 def step_tls(cfg) -> Step:
     st = Step("tls", "TLS-Zertifikat")
-    cert, _key = tls_files(cfg.relay)
+    try:
+        cert, _key = tls_files(cfg.relay)
+    except PermissionError as exc:
+        st.add(None, f"Zertifikat nicht prüfbar – kein Zugriff auf {exc.filename or 'den Zertifikatsordner'} "
+                     "(nur root darf dort lesen)")
+        st.fix.append("Als root prüfen:")
+        st.records.append("mailguard relay doctor")
+        return st
     if not cert:
         st.add(None, "Kein Zertifikat – Mails werden unverschlüsselt angenommen")
     elif "snakeoil" in cert:
@@ -358,14 +365,27 @@ def step_domain(cfg, dom, run_delivery: bool = True) -> Step:
     return st
 
 
+def _safe(key: str, title: str, fn, *args) -> Step:
+    """One broken check must not take the whole setup check down."""
+    try:
+        return fn(*args)
+    except Exception as exc:  # noqa: BLE001 - reported as a finding
+        st = Step(key, title)
+        st.add(None, f"Prüfung fehlgeschlagen: {type(exc).__name__}: {exc}")
+        return st
+
+
 def run(cfg, run_delivery: bool = True) -> list[Step]:
     """All steps in the order you would set things up."""
-    steps = [step_base(cfg)]
-    my_ip = public_ip() if cfg.relay.enabled or cfg.relay.hostname else None
-    steps.append(step_network(cfg, my_ip))
-    steps.append(step_name(cfg, my_ip))
-    steps.append(step_dnsbl(cfg, my_ip))
-    steps.append(step_tls(cfg))
+    steps = [_safe("base", "Grundinstallation", step_base, cfg)]
+    try:
+        my_ip = public_ip() if cfg.relay.enabled or cfg.relay.hostname else None
+    except Exception:  # noqa: BLE001
+        my_ip = None
+    steps.append(_safe("network", "Erreichbarkeit (Port 25)", step_network, cfg, my_ip))
+    steps.append(_safe("name", "Öffentlicher Name im DNS", step_name, cfg, my_ip))
+    steps.append(_safe("dnsbl", "DNS-Resolver und Blocklisten", step_dnsbl, cfg, my_ip))
+    steps.append(_safe("tls", "TLS-Zertifikat", step_tls, cfg))
     for dom in cfg.domains:
-        steps.append(step_domain(cfg, dom, run_delivery))
+        steps.append(_safe(f"domain:{dom.name}", f"Domain {dom.name}", step_domain, cfg, dom, run_delivery))
     return steps

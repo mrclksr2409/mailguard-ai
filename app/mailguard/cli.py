@@ -1185,7 +1185,8 @@ def _drop_privileges(args) -> None:
     """When called as root, run as the service user so DB/log files keep the right owner."""
     if os.geteuid() != 0 or args.command in ("update", "version", "config", "local-llm", "web-setup"):
         return
-    if args.command == "relay" and args.action in ("apply", "setup", "setup-dns", "cert"):
+    # doctor stays root: it looks at root-only things like /etc/letsencrypt and only reads
+    if args.command == "relay" and args.action in ("apply", "setup", "setup-dns", "cert", "doctor"):
         return
     import pwd
     try:

@@ -120,3 +120,25 @@ def test_dashboard_page(world, app):
     body = app.handle("GET", "/relay/setup", {}, {}, token, "10.0.0.1").body
     assert "1. Grundinstallation" in body and "Schritten in Ordnung" in body
     assert "Einrichtung prüfen" in app.handle("GET", "/relay", {}, {}, token, "10.0.0.1").body
+
+
+def test_root_only_certificate_folder_and_crashing_step(world, cfg, monkeypatch):
+    def denied(relay):
+        raise PermissionError(13, "Permission denied", "/etc/letsencrypt/live/mx.firma.de/fullchain.pem")
+    monkeypatch.setattr(setupcheck, "tls_files", denied)
+    monkeypatch.setattr(setupcheck, "zen_listing", lambda ip: 1 / 0)
+    steps = by_key(setupcheck.run(cfg))
+    assert steps["tls"].status == "warn" and "nur root" in steps["tls"].findings[0].text
+    assert steps["dnsbl"].status == "warn" and "ZeroDivisionError" in steps["dnsbl"].findings[0].text
+    assert "domain:privat.de" in steps                          # later steps still ran
+
+
+def test_postfix_tls_files_reports_permission_problems(monkeypatch, tmp_path):
+    from pathlib import Path
+    from mailguard.config import RelayConfig
+    from mailguard.relay import postfix
+    def stat(self, *a, **k):
+        raise PermissionError(13, "Permission denied", str(self))
+    monkeypatch.setattr(Path, "stat", stat)
+    with pytest.raises(PermissionError):
+        postfix.tls_files(RelayConfig(hostname="mx.firma.de"))
