@@ -1,0 +1,6 @@
+Tabler (https://tabler.io) – @tabler/core 1.7.4 und @tabler/icons 3.35.0
+Copyright (c) 2018-2026 The Tabler Authors / codecalm.net Paweł Kuna
+Lizenz: MIT (https://github.com/tabler/tabler/blob/main/LICENSE,
+https://github.com/tabler/tabler-icons/blob/main/LICENSE)
+Aus den npm-Paketen übernommen, nur die Sourcemap-Verweise sind entfernt.
+Aktualisieren: scripts/update-tabler.sh

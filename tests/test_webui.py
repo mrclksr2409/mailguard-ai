@@ -219,7 +219,7 @@ def test_relay_pages_and_domain_editor(app):
     settings.update({"csrf": csrf, "section": "relay", "enabled": "on", "postscreen": "on",
                      "hostname": "mx.firma.de", "report_schedule": "daily 07:15"})
     r = app.handle("POST", "/settings", {}, settings, token, "10.0.0.1")
-    assert r.headers["Location"] == "/relay"
+    assert r.headers["Location"] == "/relay/settings"
     cfg = load_config(app.config_path, check_secrets=False)
     assert cfg.relay.enabled and cfg.relay.report_schedule == "daily 07:15"
     # the learn addresses live under the hostname and are shown where people look for them
@@ -252,3 +252,19 @@ def test_quarantine_page_and_release_link(app):
     assert db.quarantine_get(qid)["state"] == "deleted"
     r = app.handle("GET", f"/q/{qid}/{row['token']}", {}, {}, None, "9.9.9.9")
     assert "bereits bearbeitet" in r.body
+
+
+def test_tabler_assets_and_menu_pages(app):
+    # Tabler is bundled with the package and served without login (the login page needs it too)
+    r = app.handle("GET", "/static/tabler/tabler.min.css", {}, {}, None, "1.2.3.4")
+    assert r.status == 200 and r.content_type.startswith("text/css") and b"Tabler" in r.raw[:200]
+    assert app.handle("GET", "/static/tabler/tabler.min.js", {}, {}, None, "1.2.3.4").status == 200
+    for bad in ("/static/../webui.py", "/static/tabler/../../webui.py", "/static/tabler/nix.css"):
+        assert app.handle("GET", bad, {}, {}, None, "1.2.3.4").status == 404, bad
+    token, _ = login(app)
+    for path in ("/mailboxes", "/lists", "/settings/llm", "/settings/checks", "/relay/settings", "/relay/setup"):
+        r = app.handle("GET", path, {}, {}, token, "10.0.0.1")
+        assert r.status == 200 and "tabler.min.css" in r.body, path
+    assert app.handle("GET", "/settings/gibtsnicht", {}, {}, token, "10.0.0.1").status == 404
+    # the sidebar marks the current section
+    assert "dropdown-item active' href='/lists'" in app.handle("GET", "/lists", {}, {}, token, "10.0.0.1").body

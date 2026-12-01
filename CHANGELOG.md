@@ -2,6 +2,7 @@
 
 ## Unveröffentlicht
 
+- **Dashboard neu auf Tabler** (Admin-Template, MIT): Seitenleiste mit neu geordnetem Menü (Mails, Postfächer, Relay, Lernen, Einstellungen, Dienst & Log), Karten und Tabellen im Tabler-Stil, Ergebnis-Balken der letzten 7 Tage, Bestätigungsdialoge beim Löschen, Hell/Dunkel-Umschalter, Handy-Menü. Neue Seiten `/mailboxes`, `/lists`, `/relay/settings`; Einstellungen als Reiter unter `/settings/<abschnitt>`. Tabler liegt im Paket (`app/mailguard/static/tabler`, Aktualisieren mit `scripts/update-tabler.sh`) – kein CDN, funktioniert offline im LAN
 - **Relay-Modus (MX):** mailguard nimmt Mails für ganze Domains direkt aus dem Internet an (Postfix auf Port 25, mailguard als Milter) und bewertet sie noch während der SMTP-Sitzung. Zustellung per IMAP direkt ins Postfach (keine SPF/DMARC-Probleme bei externen Anbietern) oder per SMTP an einen Mailserver. Pro Domain einstellbar: markieren, Quarantäne oder schon beim Absender ablehnen; Dry-Run. KI mit Zeitbudget (`smtp_time_budget`), danach entscheidet Stufe 1. Neue Abschnitte `[relay]` und `[domain:<name>]`
 - Quarantäne mit Freigabe/Löschen im Dashboard und per CLI (`mailguard quarantine …`), automatische Löschung nach `quarantine_days`; Freigeben lernt den Absender als erwünscht
 - Quarantänebericht per E-Mail (`report_schedule`, `report_to`), optional mit Freigabe-Links ins Dashboard

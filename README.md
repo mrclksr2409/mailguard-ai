@@ -352,16 +352,22 @@ headers = 0.5
 
 ## Web-Dashboard
 
-Im Browser unter `http://<container-ip>:8080`:
+Im Browser unter `http://<container-ip>:8080`. Die Oberfläche nutzt das Admin-Template
+[Tabler](https://tabler.io) (MIT); CSS, JavaScript und Icons liegen im Paket, das Dashboard braucht
+also kein Internet. Hell/Dunkel lässt sich unten im Menü umschalten. Das Menü:
 
-- **Übersicht:** Status des Filterdienstes, KI-Anbieter, alle Postfächer mit Zahlen der letzten
-  7 Tage, Lernstand und die letzten Entscheidungen
-- **Entscheidungen:** filterbar nach Postfach, Ergebnis, Absender/Betreff – Begründung per Klick
-- **Lernen & Listen:** Bayes-Stand, Absender-Reputation (einzeln zurücksetzbar), Allow-/Blocklist
-  pflegen
-- **Postfächer:** anlegen, bearbeiten, entfernen, Verbindung testen
-- **Einstellungen:** alle Abschnitte als Formular, inklusive „KI testen“; dazu ein Editor für die
-  komplette `config.ini`
+- **Übersicht:** Status von Filterdienst, KI, Quarantäne und Lernstand, alle Postfächer und
+  Relay-Domains mit den Ergebnissen der letzten 7 Tage, die letzten Entscheidungen
+- **Mails → Entscheidungen:** filterbar nach Postfach, Ergebnis, Absender/Betreff – Begründung per
+  Klick auf den Betreff; bei Relay-Mails Knöpfe „Spam“/„Kein Spam“
+- **Mails → Quarantäne:** zurückgehaltene Relay-Mails freigeben oder löschen (Zähler im Menü)
+- **Postfächer (IMAP):** anlegen, bearbeiten, entfernen, Verbindung testen
+- **Relay (MX):** *Status & Domains* (Postfix, Warteschlange, Domains), *Relay-Einstellungen*,
+  *Einrichtung prüfen*
+- **Lernen:** *Lernstand & Reputation* (Bayes-Stand, Absender-Reputation, Zurücksetzen) und
+  *Allow- & Blocklist*
+- **Einstellungen:** je Abschnitt ein Reiter (Allgemein, Schwellenwerte, KI-Anbieter inkl.
+  „KI testen“, Prüfungen, Lernen, Benachrichtigungen) und *config.ini (Experte)* zum direkten Bearbeiten
 - **Dienst & Log:** Status der Dienste und die letzten Log-Zeilen
 
 Jede Änderung wird vor dem Speichern geprüft. Der Filterdienst übernimmt Änderungen an

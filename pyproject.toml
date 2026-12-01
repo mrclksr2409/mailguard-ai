@@ -26,6 +26,9 @@ mailguard-config = "mailguard.configui:main"
 [tool.setuptools.packages.find]
 where = ["app"]
 
+[tool.setuptools.package-data]
+mailguard = ["static/tabler/*"]
+
 [tool.setuptools.dynamic]
 version = {attr = "mailguard.__version__"}
 
