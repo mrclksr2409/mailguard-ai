@@ -239,6 +239,7 @@ label{display:block;margin:.4rem 0 .1rem;font-size:.9rem}input[type=text],input[
 button{padding:.35rem .8rem;cursor:pointer}button.danger{background:#c0392b;color:#fff;border:0}button.small{padding:.1rem .45rem;font-size:.8rem;margin-top:.2rem}
 small{color:#666}details summary{cursor:pointer}code{background:#eee;padding:0 .2rem}
 .badge{display:inline-block;padding:0 .4rem;border-radius:3px;font-size:.8rem;background:#e3e7ee}
+.badge.ok{background:#dff5e3}.badge.warn{background:#fff3cd}.badge.err{background:#fbe0e0}
 """
 
 
@@ -478,7 +479,7 @@ class WebApp:
             body += (f"<h3>Relay (MX) <small>(letzte 7 Tage)</small></h3><div class='card'>"
                      f"<span class='badge'>{'aktiv' if relay_on else 'aus'}</span> {len(domains)} Domain(s): "
                      f"{e(', '.join(domains) or '–')}<p>{counts}</p><a href='/quarantine'>Quarantäne: {held} "
-                     f"zurückgehalten</a> · <a href='/relay'>Relay verwalten</a>"
+                     f"zurückgehalten</a> · <a href='/relay'>Relay verwalten</a> · <a href='/relay/setup'>Einrichtung prüfen</a>"
                      f"{self._learn_addresses_html(cfg)}</div>")
 
         from mailguard.learning import Learner
@@ -896,12 +897,72 @@ class WebApp:
         return (f"<p><small>Falsch bewertet? Weiterleiten (am besten als Anhang) an {items} – "
                 f"nicht an die Adresse unter der eigenen Domain, die kennt dein Mailanbieter nicht.</small></p>")
 
+    def page_relay_setup(self, sess: dict, method: str, form: dict) -> Response:
+        """Guided setup check: every step with findings and what to do about it."""
+        from mailguard.relay import setupcheck
+        if method == "POST":
+            from mailguard.config import load_env_file
+            load_env_file(self.env_path, override=True)
+            try:
+                cfg = load_config(self.config_path, check_secrets=False)
+            except ConfigError as exc:
+                self.flash(sess, "err", "Die Konfiguration ist fehlerhaft:<br>" + "<br>".join(e(p) for p in exc.problems))
+                return redirect("/relay/setup")
+            steps = setupcheck.run(cfg, run_delivery=form.get("delivery") == "on")
+            with self._lock:
+                self._setup_result = (time.strftime("%d.%m.%Y %H:%M:%S"), steps)
+            return redirect("/relay/setup")
+        with self._lock:
+            result = getattr(self, "_setup_result", None)
+        body = ("<div class='card'>Die Prüfung geht alles durch, was der Relay-Modus braucht – in der Reihenfolge, "
+                "in der man es einrichtet. Bei jedem Problem steht dabei, was zu tun ist; DNS-Einträge zum Abtippen. "
+                "Nach einer Änderung einfach erneut prüfen (DNS-Änderungen brauchen manchmal ein paar Minuten)."
+                f"<form method='post' action='/relay/setup' style='margin-top:.6rem'>{self.csrf(sess)}"
+                "<label class='row'><input type='checkbox' name='delivery' checked> Zustellziele mit testen "
+                "(Verbindung zum Mailserver bzw. IMAP-Login, dauert etwas länger)</label>"
+                "<button>Einrichtung jetzt prüfen</button></form></div>")
+        if result is None:
+            return Response(200, self.layout(sess, "Einrichtung prüfen", body))
+        when, steps = result
+        icon = {True: "✓", False: "✗", None: "!"}
+        cls = {True: "ham", False: "spam", None: "suspect"}
+        badge = {"ok": ("ok", "in Ordnung"), "warn": ("warn", "Hinweis"), "fail": ("err", "muss behoben werden")}
+        good = sum(st.status == "ok" for st in steps)
+        failed = [st for st in steps if st.status == "fail"]
+        summary = (f"<div class='flash {'err' if failed else 'ok'}'><b>{good} von {len(steps)} Schritten in "
+                   f"Ordnung</b> (geprüft {e(when)})")
+        if failed:
+            summary += f" – weiter mit Schritt {steps.index(failed[0]) + 1}: <b>{e(failed[0].title)}</b>"
+        else:
+            summary += " – keine Fehler gefunden" + (", nur Hinweise" if good < len(steps) else "")
+        body += summary + "</div>"
+        for n, st in enumerate(steps, 1):
+            kind, label = badge[st.status]
+            body += (f"<div class='card' id='{e(st.key)}'><h3 style='margin-top:0'>{n}. {e(st.title)} "
+                     f"<span class='badge {kind}'>{label}</span></h3><ul style='list-style:none;padding-left:0'>")
+            body += "".join(f"<li><b class='{cls[f.ok]}'>{icon[f.ok]}</b> {e(f.text)}</li>" for f in st.findings)
+            body += "</ul>"
+            fix = list(dict.fromkeys(st.fix))
+            records = list(dict.fromkeys(st.records))
+            if (fix or records) and st.status != "ok":
+                body += "<div class='flash warn'><b>So geht's:</b><br>" + "<br>".join(e(x) for x in fix)
+                if records:
+                    body += "<pre style='background:#fff;padding:.4rem;overflow-x:auto'>" + "\n".join(
+                        e(r) for r in records) + "</pre>"
+                body += "</div>"
+            if st.links:
+                body += " · ".join(f"<a href='{e(href)}'>{e(lbl)}</a>" for lbl, href in dict.fromkeys(st.links))
+            body += "</div>"
+        return Response(200, self.layout(sess, "Einrichtung prüfen", body))
+
     def _domain_names(self, ini: IniEditor) -> list[str]:
         return [sec.split(":", 1)[1] for sec in ini.sections() if sec.startswith("domain:")]
 
     def page_relay(self, sess: dict, method: str, parts: list[str], form: dict) -> Response:
         if parts and parts[0] == "domain":
             return self.page_domain(sess, method, parts[1:], form)
+        if parts and parts[0] == "setup":
+            return self.page_relay_setup(sess, method, form)
         if method == "POST" and parts and parts[0] == "flush":
             from mailguard.relay.postfix import flush_queue
             out = flush_queue()
@@ -909,7 +970,9 @@ class WebApp:
             return redirect("/relay")
         ini = self.ini()
         cfg = self.config()
-        body = ""
+        body = ("<div class='card'><b>Einrichtung prüfen:</b> geht Schritt für Schritt alles durch, was ein "
+                "funktionierender Relay braucht (Postfix, Port 25, DNS, Blocklisten, MX, SPF, Zustellung) und sagt "
+                "genau, was fehlt. <a href='/relay/setup'>Zur Einrichtungsprüfung →</a></div>")
         if not _bool(ini.get("relay", "enabled", ""), False):
             body += ("<div class='flash warn'>Der Relay-Modus ist aus. So geht's los:<ol>"
                      "<li>Im Container einmalig <code>mailguard relay setup</code> (installiert Postfix)</li>"
@@ -934,7 +997,7 @@ class WebApp:
             body += "<table><tr><th>ID</th><th>An</th><th>Grund</th></tr>" + "".join(
                 f"<tr><td>{e(it['id'])}</td><td>{e(it['to'])}</td><td><small>{e(it['reason'][:200])}</small></td></tr>"
                 for it in q["deferred"][:20]) + "</table>"
-        body += self._learn_addresses_html(cfg) + "</div>"
+        body += "</div>"
 
         body += "<h3>Domains</h3><div class='grid'>"
         overview = self.db().mailbox_overview(7)

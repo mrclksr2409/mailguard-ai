@@ -539,6 +539,21 @@ und/oder an feste Adressen. Mit `web_url` (Adresse des Dashboards) enthält jede
 Freigabe-Link. Das Dashboard bleibt dabei im LAN – die Links funktionieren nur von dort bzw. per VPN.
 Jetzt sofort senden: `mailguard relay report`.
 
+### Einrichtung prüfen
+
+Im Dashboard unter **Relay → Einrichtung prüfen** (oder `mailguard relay doctor`) geht mailguard
+alles durch, was ein funktionierender Relay braucht – in der Reihenfolge, in der man es einrichtet:
+
+1. **Grundinstallation:** Postfix installiert, hostname eingetragen, Domain angelegt, Relay an, Dienste laufen
+2. **Erreichbarkeit:** Postfix lauscht im LAN (nicht nur auf 127.0.0.1), Port 25 über die öffentliche IP
+3. **Öffentlicher Name:** A-Record des hostname zeigt auf die öffentliche IP, Reverse-DNS
+4. **DNS-Resolver und Blocklisten:** Spamhaus-Abfragen funktionieren, die eigene IP ist nicht gelistet (PBL!)
+5. **TLS-Zertifikat**
+6. **je Domain:** MX zeigt auf den hostname, Zustellziel erreichbar, SPF und DMARC vorhanden – ohne SPF
+   sind die eigenen Mails unbestätigt und das Lernen per Weiterleitung scheitert an DMARC
+
+Bei jedem Problem steht dabei, was zu tun ist, DNS-Einträge zum Abschreiben.
+
 ### Lernen im Relay-Modus
 
 Weil mailguard die Postfächer im Relay-Modus nicht sieht, gibt es zwei eigene Rückkanäle –
@@ -563,6 +578,7 @@ Abschalten: `learn_spam_address =` bzw. `learn_ham_address =` leer lassen.
 
 ```bash
 mailguard relay status                   # Dienste, Domains, Warteschlange, Quarantäne
+mailguard relay doctor                   # Einrichtung Schritt für Schritt prüfen (wie im Dashboard)
 mailguard relay check-dns [domain]       # Port 25 im Netz, Spamhaus-DNS, MX, A-Record, öffentliche IP, Reverse-DNS
 mailguard relay setup-dns                # eigenen DNS-Resolver (unbound) einrichten
 mailguard relay test-delivery <domain>   # Zielserver bzw. IMAP-Postfächer testen

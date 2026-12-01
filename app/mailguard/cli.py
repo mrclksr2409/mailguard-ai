@@ -784,6 +784,24 @@ def cmd_relay(args) -> int:
                 _finding(f)
                 problems += f.ok is False
         return 1 if problems else 0
+    if action == "doctor":
+        from mailguard.relay import setupcheck
+        steps = setupcheck.run(cfg, run_delivery=not args.no_delivery)
+        for n, st in enumerate(steps, 1):
+            print(C(BOLD, f"{n}. {st.title}"))
+            for f in st.findings:
+                _finding(f)
+            if st.status != "ok":
+                for line in dict.fromkeys(st.fix):
+                    print(f"      → {line}")
+                for rec in dict.fromkeys(st.records):
+                    print(f"        {rec}")
+        good = sum(st.status == "ok" for st in steps)
+        failed = [st.title for st in steps if st.status == "fail"]
+        print()
+        (fail if failed else ok)(f"{good} von {len(steps)} Schritten in Ordnung"
+                                 + (f" – zu beheben: {', '.join(failed)}" if failed else ""))
+        return 1 if failed else 0
     if action == "test-delivery":
         from mailguard.relay.diagnose import test_delivery
         dom = cfg.domain(args.domain)
@@ -1138,6 +1156,8 @@ def build_parser() -> argparse.ArgumentParser:
     rsub.add_parser("status", help="Dienste, Domains, Warteschlange, Quarantäne")
     rd = rsub.add_parser("check-dns", help="MX/A/PTR-Einträge prüfen")
     rd.add_argument("domain", nargs="?")
+    rdoc = rsub.add_parser("doctor", help="Einrichtung Schritt für Schritt prüfen (wie im Dashboard)")
+    rdoc.add_argument("--no-delivery", action="store_true", help="Zustellziele nicht testen")
     rt = rsub.add_parser("test-delivery", help="Zustellziel einer Domain testen")
     rt.add_argument("domain")
     rsub.add_parser("report", help="Quarantänebericht jetzt versenden")
