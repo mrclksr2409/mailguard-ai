@@ -142,3 +142,45 @@ def test_postfix_tls_files_reports_permission_problems(monkeypatch, tmp_path):
     monkeypatch.setattr(Path, "stat", stat)
     with pytest.raises(PermissionError):
         postfix.tls_files(RelayConfig(hostname="mx.firma.de"))
+
+
+class FakeSMTP:
+    """Records the HELO name; answers RCPT like hosttec does."""
+    helos: list[str] = []
+    rcpt_reply = (550, b"5.1.1 <postmaster@firma.de>: Recipient address rejected: User unknown in virtual mailbox table")
+
+    def __init__(self, host, port, timeout=None):
+        pass
+
+    def ehlo(self, name):
+        FakeSMTP.helos.append(name)
+        return 250, b"ok"
+
+    def has_extn(self, name):
+        return False
+
+    def mail(self, sender):
+        return 250, b"ok"
+
+    def rcpt(self, addr):
+        return FakeSMTP.rcpt_reply
+
+    def rset(self):
+        pass
+
+    def quit(self):
+        pass
+
+
+def test_delivery_probe_uses_relay_hostname_and_tolerates_missing_postmaster(cfg, monkeypatch):
+    from mailguard.relay import diagnose
+    monkeypatch.setattr(diagnose.smtplib, "SMTP", FakeSMTP)
+    dom = cfg.domain("firma.de")
+    dom.recipient_list = []
+    found = diagnose.test_delivery(cfg, dom)
+    assert FakeSMTP.helos[-1] == "mx.firma.de"                  # not the container's name (mailguard.local)
+    assert not any(f.ok is False for f in found)
+    assert any(f.ok is None and "gibt es dort nicht" in f.text for f in found)
+    # a real rejection stays an error
+    FakeSMTP.rcpt_reply = (450, b"4.7.1 <mx.firma.de>: Helo command rejected: Host not found")
+    assert any(f.ok is False for f in diagnose.test_delivery(cfg, dom))

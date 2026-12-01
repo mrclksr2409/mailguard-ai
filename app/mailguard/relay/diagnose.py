@@ -145,10 +145,18 @@ def _blocklist_hint(text: str, host: str) -> Finding | None:
                          "Anmeldung (deliver_username) oder delivery = imap.")
 
 
-def test_smtp_target(dom, timeout: float = 20.0) -> list[Finding]:
+def _user_unknown(code: int, text: str) -> bool:
+    low = text.lower()
+    return code in (550, 551, 553) and ("5.1.1" in low or "user unknown" in low or "unknown user" in low
+                                        or "does not exist" in low or "no such user" in low)
+
+
+def test_smtp_target(dom, timeout: float = 20.0, helo: str | None = None) -> list[Finding]:
+    """Probe the delivery target like Postfix would: same HELO name (the relay hostname)."""
     out: list[Finding] = []
     host, port = dom.deliver_host, dom.deliver_port
     probe = dom.recipient_list[0] if dom.recipient_list else f"postmaster@{dom.name}"
+    helo = helo or socket.getfqdn()
     try:
         s = smtplib.SMTP(host, port, timeout=timeout)
     except (OSError, smtplib.SMTPException) as exc:
@@ -156,12 +164,12 @@ def test_smtp_target(dom, timeout: float = 20.0) -> list[Finding]:
         hint = _blocklist_hint(str(exc), host)
         return out + [hint] if hint else out
     try:
-        code, banner = s.ehlo(socket.getfqdn())
+        code, banner = s.ehlo(helo)
         out.append(Finding(True, f"Verbunden mit {host}:{port}"))
         if s.has_extn("starttls"):
             try:
                 s.starttls(context=ssl.create_default_context())
-                s.ehlo(socket.getfqdn())
+                s.ehlo(helo)
                 out.append(Finding(True, "STARTTLS mit gültigem Zertifikat"))
             except ssl.SSLError as exc:
                 out.append(Finding(False if dom.deliver_tls == "encrypt" else None,
@@ -181,6 +189,11 @@ def test_smtp_target(dom, timeout: float = 20.0) -> list[Finding]:
         text = resp.decode(errors="replace") if isinstance(resp, bytes) else str(resp)
         if 200 <= code < 300:
             out.append(Finding(True, f"Empfänger {probe} wird angenommen ({code})"))
+        elif _user_unknown(code, text) and not dom.recipient_list:
+            # the server knows the domain, it only has no postmaster mailbox – delivery works
+            out.append(Finding(None, f"Testadresse {probe} gibt es dort nicht ({code}) – der Server nimmt aber "
+                                     f"Mails für {dom.name} an. Für einen vollständigen Test eine echte Adresse "
+                                     "unter recipient_list eintragen (oder postmaster@ beim Anbieter anlegen)"))
         else:
             out.append(Finding(False, f"Empfänger {probe} abgelehnt: {code} {text}"))
             hint = _blocklist_hint(text, host)
@@ -229,4 +242,6 @@ def test_imap_targets(cfg, dom) -> list[Finding]:
 
 
 def test_delivery(cfg, dom) -> list[Finding]:
-    return test_imap_targets(cfg, dom) if dom.delivery == "imap" else test_smtp_target(dom)
+    if dom.delivery == "imap":
+        return test_imap_targets(cfg, dom)
+    return test_smtp_target(dom, helo=cfg.relay.hostname or None)
