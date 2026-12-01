@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import threading
 from dataclasses import dataclass
@@ -421,6 +422,31 @@ class Database:
         with self._lock:
             return self.conn.execute(sql, params).fetchall()
 
+    def message_row(self, row_id: int) -> sqlite3.Row | None:
+        with self._lock:
+            return self.conn.execute("SELECT * FROM messages WHERE id=?", (row_id,)).fetchone()
+
+    def find_relay_message(self, *, message_id: str = "", from_addr: str = "", subject: str | None = None,
+                           days: int = 30) -> sqlite3.Row | None:
+        """Newest relay decision matching the Message-ID, or else sender (+ subject, if given)."""
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with self._lock:
+            if message_id:
+                row = self.conn.execute(
+                    "SELECT * FROM messages WHERE source='relay' AND message_id=? ORDER BY id DESC LIMIT 1",
+                    (message_id,)).fetchone()
+                if row:
+                    return row
+            if not from_addr:
+                return None
+            rows = self.conn.execute(
+                "SELECT * FROM messages WHERE source='relay' AND LOWER(from_addr)=? AND created_at >= ? "
+                "ORDER BY id DESC LIMIT 200", (from_addr.lower(), cutoff)).fetchall()
+        if subject is None:
+            return rows[0] if rows else None
+        want = _norm_subject(subject)
+        return next((r for r in rows if _norm_subject(r["subject"] or "") == want), None)
+
     def recent(self, limit: int = 20, mailbox: str | None = None) -> list[sqlite3.Row]:
         with self._lock:
             if mailbox:
@@ -520,3 +546,10 @@ def backup_database(path: str, dest: str) -> None:
     except OSError:
         pass
 
+
+_SUBJECT_PREFIX = re.compile(r"^\s*((re|aw|wg|fw|fwd|wtr|tr|sv|vs|antw)\s*(\[\d+\])?\s*:\s*)+", re.IGNORECASE)
+
+
+def _norm_subject(subject: str) -> str:
+    """Subject without Re:/AW:/WG:/Fwd: prefixes and with collapsed whitespace, for matching."""
+    return " ".join(_SUBJECT_PREFIX.sub("", subject or "").split()).lower()[:200]

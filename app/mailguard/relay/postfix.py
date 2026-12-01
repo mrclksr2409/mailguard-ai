@@ -72,6 +72,13 @@ def render(cfg, postfix_dir: str = POSTFIX_DIR, tls: tuple[str, str] | None = No
         if d.deliver_username:
             sasl.append(f"{nexthop}\t{d.deliver_username}:{d.deliver_password}")
 
+    # learn addresses (spam@<hostname> …): accepted, read by the milter, then discarded by Postfix
+    learn = relay.learn_addresses()
+    if learn and relay.hostname not in {d.name for d in domains}:
+        relay_domains.append(f"{relay.hostname}\tOK")
+        transport.append(f"{relay.hostname}\tdiscard:")
+        recipients += [f"{a}\tOK" for a in sorted(learn)]
+
     header = "# erzeugt von mailguard (mailguard relay apply) – nicht von Hand ändern\n"
     for name, lines in (("relay_domains", relay_domains), ("transport", transport),
                         ("relay_recipients", recipients), ("recipient_access", access),

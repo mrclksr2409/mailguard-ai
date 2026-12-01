@@ -144,6 +144,9 @@ RELAY_SETTINGS: list[tuple[str, str, list[tuple]]] = [
         ("report_to", "Bericht an: recipients (jeder Empfänger seine Mails) und/oder Adressen", "str", None),
         ("report_from", "Absender des Berichts (leer = postmaster@hostname)", "str", None),
         ("web_url", "Adresse dieses Dashboards für Freigabe-Links, z. B. http://192.168.1.50:8080", "str", None),
+        ("learn_spam_address", "Lern-Adresse für Spam (Teil vor @hostname, leer = aus)", "str", None),
+        ("learn_ham_address", "Lern-Adresse für „kein Spam“ (Teil vor @hostname, leer = aus)", "str", None),
+        ("learn_senders", "Wer außer den Relay-Domains lernen darf (Adressen/Domains, kommagetrennt)", "str", None),
         ("tls_cert_file", "TLS-Zertifikat (leer = Let's Encrypt, sonst selbstsigniert)", "str", None),
         ("tls_key_file", "TLS-Schlüssel", "str", None),
     ]),
@@ -233,7 +236,7 @@ table{border-collapse:collapse;width:100%;font-size:.9rem}td,th{border-bottom:1p
 .flash{padding:.6rem;border-radius:4px;margin-bottom:.8rem}.ok{background:#dff5e3}.err{background:#fbe0e0}.warn{background:#fff3cd}
 label{display:block;margin:.4rem 0 .1rem;font-size:.9rem}input[type=text],input[type=password],input[type=number],select,textarea{width:100%;padding:.3rem;box-sizing:border-box}
 .row{display:flex;gap:.5rem;align-items:center}.row input[type=checkbox]{width:auto}
-button{padding:.35rem .8rem;cursor:pointer}button.danger{background:#c0392b;color:#fff;border:0}
+button{padding:.35rem .8rem;cursor:pointer}button.danger{background:#c0392b;color:#fff;border:0}button.small{padding:.1rem .45rem;font-size:.8rem;margin-top:.2rem}
 small{color:#666}details summary{cursor:pointer}code{background:#eee;padding:0 .2rem}
 .badge{display:inline-block;padding:0 .4rem;border-radius:3px;font-size:.8rem;background:#e3e7ee}
 """
@@ -357,6 +360,8 @@ class WebApp:
             if not parts:
                 return self.page_overview(sess)
             if parts[0] == "messages":
+                if method == "POST" and len(parts) == 3 and parts[2] == "learn" and parts[1].isdigit():
+                    return self._learn_message(sess, int(parts[1]), form)
                 return self.page_messages(sess, query)
             if parts[0] == "learning":
                 return self.page_learning(sess, method, parts[1:], form)
@@ -487,10 +492,15 @@ class WebApp:
                  f"{corrections} · beobachtete Mails: {watched} · <a href='/learning'>Details</a></div>")
 
         rows = db.messages(limit=15)
-        body += "<h3>Letzte Entscheidungen</h3>" + self._messages_table(rows)
+        body += "<h3>Letzte Entscheidungen</h3>" + self._messages_table(rows, sess, back="/")
         return Response(200, self.layout(sess, "Übersicht", body))
 
-    def _messages_table(self, rows) -> str:
+    def _messages_table(self, rows, sess: dict | None = None, back: str = "/messages") -> str:
+        learned: dict = {}
+        relay_rows = [r for r in rows if (r["mailbox"] or "").startswith("relay:")]
+        if sess is not None and relay_rows:
+            from mailguard.learning import Learner
+            learned = Learner(self.db()).items_state([(r["mailbox"], r["message_id"] or "") for r in relay_rows])
         out = ("<div class='card'><table><tr><th>Zeit (UTC)</th><th>Postfach</th><th>Ergebnis</th><th>Score</th>"
                "<th>Von</th><th>Betreff</th><th>Aktion</th></tr>")
         for r in rows:
@@ -501,8 +511,46 @@ class WebApp:
                     f"<td>{r['score']:g}</td><td>{e(r['from_addr'])}</td>"
                     f"<td><details><summary>{e(r['subject'] or '(ohne Betreff)')}</summary><small>"
                     + "<br>".join(e(x) for x in reasons) + f"</small></details></td><td><small>{e(r['action'])}"
-                    "</small></td></tr>")
+                    "</small>" + self._learn_buttons(r, sess, learned, back) + "</td></tr>")
         return out + "</table></div>"
+
+    def _learn_buttons(self, r, sess: dict | None, learned: dict, back: str) -> str:
+        """'Spam' / 'Kein Spam' for relay decisions (IMAP mailboxes learn from moving mails)."""
+        if sess is None or not (r["mailbox"] or "").startswith("relay:"):
+            return ""
+        state = learned.get((r["mailbox"], r["message_id"] or ""))
+        note = {"spam": "<br><small class='spam'>gelernt: Spam</small>",
+                "ham": "<br><small class='ham'>gelernt: kein Spam</small>"}.get(state or "", "")
+        out = note
+        for label, text in (("spam", "Spam"), ("ham", "Kein Spam")):
+            if state == label:
+                continue
+            out += (f"<form method='post' action='/messages/{int(r['id'])}/learn' style='display:inline'>"
+                    f"{self.csrf(sess)}<input type='hidden' name='label' value='{label}'>"
+                    f"<input type='hidden' name='back' value='{e(back)}'>"
+                    f"<button class='small{' danger' if label == 'spam' else ''}'>{text}</button></form> ")
+        return ("" if note else "<br>") + out
+
+    def _learn_message(self, sess: dict, row_id: int, form: dict) -> Response:
+        from mailguard.learning import Learner
+        label = form.get("label", "")
+        back = form.get("back", "/messages")
+        if not back.startswith("/") or back.startswith("//"):
+            back = "/messages"
+        db = self.db()
+        row = db.message_row(row_id)
+        if row is None or label not in ("spam", "ham") or not (row["mailbox"] or "").startswith("relay:"):
+            self.flash(sess, "err", "Eintrag nicht gefunden")
+            return redirect(back)
+        cfg = self.config()
+        learner = Learner(db, cfg.learning if cfg else LearningConfig())
+        item = learner.item(row["mailbox"], row["message_id"] or "")
+        res = learner.feedback(row["mailbox"], label, item=item, address=row["from_addr"] or "")
+        what = "Spam" if label == "spam" else "kein Spam"
+        how = "" if item else " (nur Absender – Wortdaten dieser Mail sind nicht gespeichert)"
+        extra = " – Absender steht jetzt auf der Allowlist" if res.get("allowlisted") else ""
+        self.flash(sess, "ok", f"Als {what} gelernt: {e(row['from_addr'] or '?')}{how}{extra}")
+        return redirect(back)
 
     # -- pages: messages ------------------------------------------------------------
 
@@ -511,7 +559,9 @@ class WebApp:
         verdict = query.get("verdict", "")
         search = query.get("q", "")
         limit = min(int(query.get("limit", "200") or 200), 2000)
-        names = [s.split(":", 1)[1] for s in self.ini().sections() if s.startswith("mailbox:")]
+        sections = self.ini().sections()
+        names = ([s.split(":", 1)[1] for s in sections if s.startswith("mailbox:")]
+                 + ["relay:" + s.split(":", 1)[1] for s in sections if s.startswith("domain:")])
         opts = "".join(f"<option {'selected' if n == mailbox else ''}>{e(n)}</option>" for n in names)
         vopts = "".join(f"<option value='{k}' {'selected' if k == verdict else ''}>{v}</option>"
                         for k, v in VERDICT_LABELS.items())
@@ -522,7 +572,8 @@ class WebApp:
         rows = self.db().messages(limit=limit, mailbox=mailbox or None, verdict=verdict or None,
                                   search=search or None)
         body += f"<p><small>{len(rows)} Einträge · Begründung per Klick auf den Betreff</small></p>"
-        body += self._messages_table(rows)
+        qs = "&".join(f"{k}={quote(v)}" for k, v in (("mailbox", mailbox), ("verdict", verdict), ("q", search)) if v)
+        body += self._messages_table(rows, sess, back="/messages" + (f"?{qs}" if qs else ""))
         return Response(200, self.layout(sess, "Entscheidungen", body))
 
     # -- pages: learning & lists -------------------------------------------------------
@@ -890,6 +941,14 @@ class WebApp:
                      f"<span class='badge'>{state}</span><br><small>→ {e(target[:80])}</small><p>{counts_txt}</p>"
                      f"<a href='/messages?mailbox={quote('relay:' + name)}'>Entscheidungen ansehen</a></div>")
         body += "<div class='card'><a href='/relay/domain/new'>+ Domain hinzufügen</a></div></div>"
+        learn = cfg.relay.learn_addresses() if cfg else {}
+        if learn:
+            addrs = " · ".join(f"<code>{e(a)}</code> ({'Spam' if lbl == 'spam' else 'kein Spam'})"
+                               for a, lbl in learn.items())
+            body += ("<div class='card'><b>Lernen per Weiterleitung:</b> " + addrs + "<br><small>Falsch bewertete "
+                     "Mails an diese Adressen weiterleiten – am besten „als Anhang“, dann ist es exakt. Nur Absender "
+                     "der eigenen Domains (DMARC/SPF/DKIM pass). Alternativ: Knöpfe „Spam“/„Kein Spam“ unter "
+                     "<a href='/messages'>Entscheidungen</a>.</small></div>")
 
         for section, title, spec in RELAY_SETTINGS:
             values = {}

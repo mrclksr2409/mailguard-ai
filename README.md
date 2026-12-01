@@ -539,6 +539,26 @@ und/oder an feste Adressen. Mit `web_url` (Adresse des Dashboards) enthält jede
 Freigabe-Link. Das Dashboard bleibt dabei im LAN – die Links funktionieren nur von dort bzw. per VPN.
 Jetzt sofort senden: `mailguard relay report`.
 
+### Lernen im Relay-Modus
+
+Weil mailguard die Postfächer im Relay-Modus nicht sieht, gibt es zwei eigene Rückkanäle –
+ohne Zugangsdaten pro Postfach:
+
+- **Weiterleiten an die Lern-Adressen** `spam@<hostname>` und `kein-spam@<hostname>`
+  (z. B. `spam@mailguard.meine-domain.de`). Sie liegen absichtlich unter dem `hostname` und nicht
+  unter der eigenen Domain: Der Mailanbieter kennt sie nicht und schickt sie über DNS (A-Record) an
+  mailguard, statt sie selbst zuzustellen. Am besten **„als Anhang weiterleiten“** – dann findet
+  mailguard die Original-Bewertung exakt. Bei normaler Weiterleitung sucht er die Mail über Absender
+  und Betreff unter den Entscheidungen der letzten 30 Tage. Lernen dürfen nur Absender der
+  Relay-Domains (zusätzlich `learn_senders`), deren Mail DMARC, SPF oder DKIM besteht. Lern-Mails
+  werden nie zugestellt; das Ergebnis steht im Log (`journalctl -u mailguard-relay | grep Lern-Mail`).
+- **Knöpfe „Spam“ / „Kein Spam“** im Dashboard unter *Entscheidungen* bei jeder Relay-Mail.
+
+Beides wirkt wie eine Korrektur im IMAP-Modus: Bayes-Filter umlernen, Absender-Reputation anpassen,
+nach `allow_after_corrections` Rückholungen kommt der Absender auf die Allowlist. Gespeichert werden
+dafür nur gesalzene Wort-Hashes, keine Inhalte; sie werden nach `retention_days` gelöscht.
+Abschalten: `learn_spam_address =` bzw. `learn_ham_address =` leer lassen.
+
 ### Befehle
 
 ```bash

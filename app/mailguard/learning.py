@@ -299,6 +299,42 @@ class Learner:
                 self._resolve(item2, "spam", "spam")
         return {"address": address}
 
+    def sender_feedback(self, address: str, label: str) -> dict:
+        """Only the sender is known (no word hashes): adjust its reputation."""
+        if not address:
+            return {"address": ""}
+        if label == "spam":
+            self._rep_update(address, +REPUTATION_STEP, is_ham=False)
+            return {"address": address}
+        corrections = self._rep_update(address, -REPUTATION_STEP, is_ham=True)
+        threshold = self.cfg.allow_after_corrections if self.cfg else 3
+        allowlisted = bool(threshold and corrections >= threshold and self.db.list_add(
+            "allow", address, "learned", note=f"{corrections}× als „kein Spam“ gemeldet"))
+        return {"address": address, "corrections": corrections, "allowlisted": allowlisted}
+
+    def feedback(self, mailbox: str, label: str, item: LearnItem | None = None, msg=None,
+                 address: str = "") -> dict:
+        """Explicit user feedback ('spam' / 'ham') on a mail, from the dashboard or a learn address.
+        Uses the stored word hashes when the mail is known, else the mail itself, else only the sender."""
+        if item is None and msg is None:
+            return self.sender_feedback(address, label)
+        if label == "spam":
+            return self.spam_signal(mailbox, msg=None if item else msg, item=item)
+        return self.ham_correction(mailbox, item, msg=None if item else msg)
+
+    def items_state(self, keys: list[tuple[str, str]]) -> dict[tuple[str, str], str]:
+        """(mailbox, message_id) -> state of the tracked item, for showing what was learned."""
+        out: dict[tuple[str, str], str] = {}
+        with self.db._lock:
+            for mailbox, mid in keys:
+                if not mid:
+                    continue
+                row = self.db.conn.execute("SELECT state FROM learn_items WHERE mailbox=? AND message_id=?",
+                                           (mailbox, mid)).fetchone()
+                if row:
+                    out[(mailbox, mid)] = row[0]
+        return out
+
     def confirm(self, item: LearnItem, explicit: bool = True) -> None:
         """mailguard was right: the user deleted the mail / moved it to spam (explicit),
         or it simply stayed in the target folder for a long time (implicit).

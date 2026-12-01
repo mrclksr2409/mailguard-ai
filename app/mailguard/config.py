@@ -174,6 +174,21 @@ class RelayConfig:
     report_to: list[str] = field(default_factory=lambda: ["recipients"])
     report_from: str = ""
     web_url: str = ""             # base URL of the dashboard for release links
+    # learning by forwarding: <local part>@<hostname> (empty = off)
+    learn_spam_address: str = "spam"
+    learn_ham_address: str = "kein-spam"
+    learn_senders: list[str] = field(default_factory=list)  # besides the relay domains: addresses/domains
+
+    def learn_addresses(self) -> dict[str, str]:
+        """Full learn addresses -> 'spam' | 'ham' (they live under the relay hostname, whose
+        A record routes mail to us even when the mailbox provider hosts the real domain)."""
+        if not self.hostname:
+            return {}
+        out = {}
+        for local, label in ((self.learn_spam_address, "spam"), (self.learn_ham_address, "ham")):
+            if local:
+                out[f"{local}@{self.hostname}"] = label
+        return out
 
 
 @dataclass
@@ -664,7 +679,16 @@ def _load_relay(cp, problems, unresolved, general, mailboxes, check_secrets, nee
         report_to=[x.lower() for x in r.list("report_to", ["recipients"])],
         report_from=r.str("report_from", "").lower(),
         web_url=r.str("web_url", "").rstrip("/"),
+        learn_spam_address=r.str("learn_spam_address", "spam").lower(),
+        learn_ham_address=r.str("learn_ham_address", "kein-spam").lower(),
+        learn_senders=[x.lower() for x in r.list("learn_senders", [])],
     )
+    for key in ("learn_spam_address", "learn_ham_address"):
+        value = getattr(relay, key)
+        if value and not re.fullmatch(r"[a-z0-9][a-z0-9._+-]*", value):
+            problems.append(f"[relay] {key}: nur der Teil vor dem @ (Buchstaben, Ziffern, . _ + -)")
+    if relay.learn_spam_address and relay.learn_spam_address == relay.learn_ham_address:
+        problems.append("[relay] learn_spam_address und learn_ham_address müssen sich unterscheiden")
     if relay.on_failure not in ("tempfail", "accept"):
         problems.append("[relay] on_failure: erlaubt sind tempfail, accept")
     if parse_schedule(relay.report_schedule) is None:

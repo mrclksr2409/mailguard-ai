@@ -144,6 +144,15 @@ class RelaySession:
         start = time.monotonic()
         raw = self.raw_message()
         msg = parse_message(raw)
+
+        learn_map = cfg.relay.learn_addresses()
+        learn_rcpts = [r for r in self.env.rcpts if r.lower() in learn_map]
+        if learn_rcpts:
+            self._learn_mail(msg, [learn_map[r.lower()] for r in learn_rcpts])
+            self.env.rcpts = [r for r in self.env.rcpts if r not in learn_rcpts]
+            if not self.env.rcpts:
+                return Result(reply="discard")
+
         verdict = self._evaluate(msg, progress)
 
         result = Result()
@@ -185,7 +194,7 @@ class RelaySession:
                 result.reply = "discard"
                 action_desc = f"quarantine#{qid}"
             else:
-                result.delete_rcpts = held
+                result.delete_rcpts = held + learn_rcpts
                 result.reply = "continue"
                 self._add_headers(result, msg, verdict)
                 action_desc = "deliver" if verdict.category == HAM else "tag"
@@ -206,6 +215,19 @@ class RelaySession:
                  extra={"fields": {"relay": primary, "verdict": verdict.category, "score": verdict.score,
                                    "action": action_desc, "queue_id": self.env.queue_id}})
         return result
+
+    def _learn_mail(self, msg, labels: list[str]) -> None:
+        """A forward to spam@/kein-spam@<hostname>: authenticate the sender (stage 1 only), then learn."""
+        from mailguard.relay import learnmail
+        try:
+            ctx = self._context()
+            evaluate(msg, ctx, self.rt.services.llm, use_llm=False)
+            text = learnmail.handle(self.rt, msg, self.env.mail_from, labels, ctx.state)
+        except Exception as exc:  # noqa: BLE001 - a learn mail must never break mail flow
+            log.exception("Lern-Mail konnte nicht verarbeitet werden")
+            text = f"Fehler: {exc}"
+        log.info("%s Lern-Mail von %s: %s", self.env.queue_id or "-", msg.from_addr or self.env.mail_from or "?",
+                 text, extra={"fields": {"learn": labels[0], "queue_id": self.env.queue_id}})
 
     def _evaluate(self, msg, progress) -> Verdict:
         """Full evaluation within smtp_time_budget, otherwise stage 1 only."""
@@ -331,8 +353,9 @@ class RelaySession:
                     trained = "spam"
                 if trained:
                     learner.train(hashes, trained)
-            if qid is not None:
-                learner.remember(f"relay:{primary}", msg.message_id, msg.from_addr, verdict.category,
-                                 "quarantine", hashes, trained)
+            # every relay mail is remembered (word hashes only), so a later correction via the
+            # dashboard or a learn address can relabel exactly what was trained
+            learner.remember(f"relay:{primary}", msg.message_id, msg.from_addr, verdict.category,
+                             "quarantine" if qid is not None else "delivered", hashes, trained)
         except Exception as exc:
             log.debug("Lernen fehlgeschlagen: %s", exc)

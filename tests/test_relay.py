@@ -735,3 +735,160 @@ def test_setup_local_resolver_switches_only_when_unbound_works(tmp_path, monkeyp
     calls.clear()
     res = resolver.setup_local_resolver(run, str(conf), str(pve), status=lambda ns=None: (True, "ok"), wait=0)
     assert res[0].ok is True and calls == []
+
+
+# --- learning by forwarding (spam@ / kein-spam@<hostname>) ----------------------------------------
+
+def _attached(original_headers, body=b"Hallo\r\n") -> tuple[list, bytes]:
+    """Headers and body of a forward with the original as message/rfc822 attachment."""
+    inner = "\r\n".join(f"{k}: {v}" for k, v in original_headers).encode() + b"\r\n\r\n" + body
+    boundary = "XYZ"
+    headers = [("From", "Chef <chef@firma.de>"), ("To", "spam@mx.firma.de"), ("Subject", "WG: Billig"),
+               ("Message-ID", "<fwd1@firma.de>"), ("MIME-Version", "1.0"),
+               ("Content-Type", f'multipart/mixed; boundary="{boundary}"')]
+    out = (f"--{boundary}\r\nContent-Type: text/plain\r\n\r\nSiehe Anhang\r\n--{boundary}\r\n"
+           "Content-Type: message/rfc822\r\n\r\n").encode() + inner + f"\r\n--{boundary}--\r\n".encode()
+    return headers, out
+
+
+@pytest.fixture
+def trusted_forwarder(monkeypatch):
+    from mailguard.relay import learnmail
+    monkeypatch.setattr(learnmail, "sender_allowed", lambda *a, **k: (True, "DMARC pass"))
+
+
+def test_learn_addresses_in_postfix_maps(rcfg):
+    assert rcfg.relay.learn_addresses() == {"spam@mx.firma.de": "spam", "kein-spam@mx.firma.de": "ham"}
+    plan = postfix.render(rcfg, "/etc/postfix", tls=("", ""))
+    assert "mx.firma.de\tOK" in plan.maps["relay_domains"]
+    assert "mx.firma.de\tdiscard:" in plan.maps["transport"]
+    assert "spam@mx.firma.de\tOK" in plan.maps["relay_recipients"]
+    assert "kein-spam@mx.firma.de\tOK" in plan.maps["relay_recipients"]
+
+
+def test_learn_addresses_can_be_switched_off(config_file):
+    cfg = load_config(relay_config(config_file, base_extra=RELAY.replace(
+        "web_url = http://192.168.1.50:8080", "web_url =\nlearn_spam_address =\nlearn_ham_address =")))
+    assert cfg.relay.learn_addresses() == {}
+    assert "discard:" not in postfix.render(cfg, "/etc/postfix", tls=("", "")).maps["transport"]
+
+
+def test_learn_address_validation(config_file):
+    with pytest.raises(ConfigError, match="learn_spam_address"):
+        load_config(relay_config(config_file, base_extra=RELAY.replace(
+            "web_url = http://192.168.1.50:8080", "learn_spam_address = spam@x.de")))
+
+
+def test_sender_allowed_needs_own_domain_and_authentication(rcfg):
+    from types import SimpleNamespace
+
+    from mailguard.relay.learnmail import sender_allowed
+    domains = [d.name for d in rcfg.domains]
+    own = SimpleNamespace(from_addr="chef@firma.de", from_domain="firma.de")
+    assert sender_allowed(rcfg.relay, domains, own, "", {"dmarc": {"result": "pass"}})[0]
+    assert sender_allowed(rcfg.relay, domains, own, "", {"spf": {"result": "pass", "domain": "firma.de"}})[0]
+    assert sender_allowed(rcfg.relay, domains, own, "", {"dkim": [{"result": "pass", "domain": "firma.de"}]})[0]
+    assert not sender_allowed(rcfg.relay, domains, own, "", {})[0]                      # not authenticated
+    assert not sender_allowed(rcfg.relay, domains, own, "", {"dmarc": {"result": "fail"},
+                                                             "spf": {"result": "pass", "domain": "firma.de"}})[0]
+    assert not sender_allowed(rcfg.relay, domains, own, "",                              # SPF of another domain
+                              {"spf": {"result": "pass", "domain": "evil.example"}})[0]
+    stranger = SimpleNamespace(from_addr="x@evil.example", from_domain="evil.example")
+    assert not sender_allowed(rcfg.relay, domains, stranger, "", {"dmarc": {"result": "pass"}})[0]
+    rcfg.relay.learn_senders = ["ich@gmail.com"]
+    me = SimpleNamespace(from_addr="ich@gmail.com", from_domain="gmail.com")
+    other_gmail = SimpleNamespace(from_addr="du@gmail.com", from_domain="gmail.com")
+    assert sender_allowed(rcfg.relay, domains, me, "", {"dmarc": {"result": "pass"}})[0]
+    assert not sender_allowed(rcfg.relay, domains, other_gmail, "", {"dmarc": {"result": "pass"}})[0]
+
+
+def test_find_original_inline_forward():
+    from mailguard.message import parse_message
+    from mailguard.relay.learnmail import find_original
+    raw = ("From: chef@firma.de\r\nTo: spam@mx.firma.de\r\nSubject: WG: Billig\r\n\r\nGuck mal\r\n\r\n"
+           "Anfang der weitergeleiteten Nachricht:\r\n\r\nVon: Shop <spam@bad.example>\r\n"
+           "Betreff: Billig\r\nDatum: 30. November 2026\r\nAn: chef@firma.de\r\n\r\nKaufen!\r\n").encode()
+    orig = find_original(parse_message(raw))
+    assert orig.msg is None and orig.from_addr == "spam@bad.example" and orig.subject == "Billig"
+
+
+def test_forward_as_attachment_relabels_original(runtime, rdb, trusted_forwarder):
+    from mailguard.learning import Learner
+    rt = runtime()
+    run_session(rt, ["chef@firma.de"], HAM_HEADERS)
+    learner = Learner(rdb)
+    assert learner.item("relay:firma.de", "<m1@example.org>").state == "open"   # delivered mails are remembered
+    headers, body = _attached(HAM_HEADERS)
+    s, res, _ = run_session(rt, ["spam@mx.firma.de"], headers, body=body, mail_from="chef@firma.de",
+                            ip="91.198.157.92")
+    assert res.reply == "discard"
+    item = learner.item("relay:firma.de", "<m1@example.org>")
+    assert item.state == "spam" and item.trained == "spam"
+    assert learner.reputation("anna@example.org")[0] > 0
+    assert len(rdb.messages(limit=10)) == 1          # the learn mail is no decision of its own
+
+
+def test_inline_forward_matches_by_sender_and_subject(runtime, rdb, trusted_forwarder):
+    from mailguard.learning import Learner
+    rt = runtime()
+    run_session(rt, ["chef@firma.de"], HAM_HEADERS)
+    body = (b"Das ist kein Spam\r\n\r\n---------- Forwarded message ---------\r\n"
+            b"From: Anna <anna@example.org>\r\nDate: Mon, 30 Nov 2026\r\nSubject: Termin morgen\r\n"
+            b"To: chef@firma.de\r\n\r\nHallo\r\n")
+    headers = [("From", "chef@firma.de"), ("To", "kein-spam@mx.firma.de"), ("Subject", "Fwd: Termin morgen"),
+               ("Message-ID", "<fwd2@firma.de>")]
+    _, res, _ = run_session(rt, ["kein-spam@mx.firma.de"], headers, body=body, mail_from="chef@firma.de")
+    assert res.reply == "discard"
+    assert Learner(rdb).item("relay:firma.de", "<m1@example.org>").state == "ham"
+    assert Learner(rdb).reputation("anna@example.org")[0] < 0
+
+
+def test_unauthenticated_learn_mail_is_ignored(runtime, rdb):
+    from mailguard.learning import Learner
+    rt = runtime()
+    run_session(rt, ["chef@firma.de"], HAM_HEADERS)
+    headers, body = _attached(HAM_HEADERS)
+    _, res, _ = run_session(rt, ["spam@mx.firma.de"], headers, body=body, mail_from="chef@firma.de")
+    assert res.reply == "discard"                     # never delivered, but …
+    assert Learner(rdb).item("relay:firma.de", "<m1@example.org>").state == "open"   # … nothing learned
+
+
+def test_learn_address_among_normal_recipients(runtime, rdb, trusted_forwarder):
+    rt = runtime()
+    _, res, _ = run_session(rt, ["chef@firma.de", "spam@mx.firma.de"], HAM_HEADERS)
+    assert res.reply == "continue" and res.delete_rcpts == ["spam@mx.firma.de"]
+
+
+def test_dashboard_learn_buttons(config_file, tmp_path):
+    from mailguard.learning import Learner
+    from mailguard.webui import WebApp, hash_password
+    path = relay_config(config_file)
+    text = Path(path).read_text(encoding="utf-8") + f"\n[web]\npassword_hash = {hash_password('richtig-geheim')}\n"
+    Path(path).write_text(text, encoding="utf-8")
+    app = WebApp(path, str(tmp_path / "e.env"))
+    try:
+        db = app.db()
+        db.record_relay(domain="firma.de", queue_id="Q1", message_id="<m9@x>", from_addr="werbung@shop.example",
+                        from_domain="shop.example", subject="Angebot", score=1.0, verdict="ham", llm_used=False,
+                        llm_class=None, llm_conf=None, reasons=[], action="deliver", dry_run=False,
+                        client_ip="1.2.3.4", envelope_from="werbung@shop.example", recipients=["chef@firma.de"])
+        learner = Learner(db)
+        learner.remember("relay:firma.de", "<m9@x>", "werbung@shop.example", "ham", "delivered", [1, 2, 3], "ham")
+        r = app.handle("POST", "/login", {}, {"password": "richtig-geheim"}, None, "10.0.0.1")
+        token = r.headers["Set-Cookie"].split("mg_session=")[1].split(";")[0]
+        csrf = app.sessions[token]["csrf"]
+        page = app.handle("GET", "/messages", {}, {}, token, "10.0.0.1").body
+        row_id = db.messages(limit=1)[0]["id"]
+        assert f"/messages/{row_id}/learn" in page and "Kein Spam" in page
+        r = app.handle("POST", f"/messages/{row_id}/learn", {}, {"csrf": csrf, "label": "spam", "back": "/messages"},
+                       token, "10.0.0.1")
+        assert r.status == 303 and r.headers["Location"] == "/messages"
+        item = learner.item("relay:firma.de", "<m9@x>")
+        assert item.state == "spam" and item.trained == "spam"
+        assert "gelernt: Spam" in app.handle("GET", "/messages", {}, {}, token, "10.0.0.1").body
+        # foreign redirect targets are not followed
+        r = app.handle("POST", f"/messages/{row_id}/learn", {}, {"csrf": csrf, "label": "ham",
+                                                                 "back": "//evil.example"}, token, "10.0.0.1")
+        assert r.headers["Location"] == "/messages"
+    finally:
+        app.close()

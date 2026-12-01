@@ -108,6 +108,11 @@ class RelayService:
             rt.quarantine.cleanup(rt.config.relay.quarantine_days)
         except Exception as exc:
             log.warning("Quarantäne aufräumen fehlgeschlagen: %s", exc)
+        try:
+            if rt.services.learner is not None:  # word hashes of relay mails (also without IMAP mailboxes)
+                rt.services.learner.cleanup(rt.config.general.retention_days)
+        except Exception as exc:
+            log.warning("Lerndaten aufräumen fehlgeschlagen: %s", exc)
 
     def reports(self, now: datetime | None = None) -> None:
         rt = self.runtime
