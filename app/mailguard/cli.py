@@ -882,6 +882,13 @@ def _relay_status(cfg) -> int:
             print(f"    {it['id']} an {it['to']}: {it['reason'][:120]}")
     counts = open_database(cfg.general.database).quarantine_counts()
     print(f"  Quarantäne: {counts.get('held', 0)} zurückgehalten, {counts.get('released', 0)} freigegeben")
+    learn = cfg.relay.learn_addresses()
+    if learn:
+        label = {"spam": "Spam", "ham": "kein Spam"}
+        print("  Lern-Adressen (falsch bewertete Mails hierhin weiterleiten): "
+              + ", ".join(f"{addr} ({label[kind]})" for addr, kind in learn.items()))
+    else:
+        print("  Lern-Adressen: aus (hostname oder learn_spam_address/learn_ham_address leer)")
     return 0
 
 

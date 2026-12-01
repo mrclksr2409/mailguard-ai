@@ -9,6 +9,7 @@
 - Befehle `mailguard relay setup|apply|cert|status|check-dns|test-delivery|report`; Postfix-Konfiguration wird bei jeder Änderung der config.ini automatisch übernommen (`mailguard-relay-apply.path`)
 - Relay: Ändert sich `inet_interfaces`/`inet_protocols`, wird Postfix neu gestartet statt nur neu geladen – vorher lauschte Postfix nach dem Einschalten des Relays weiter nur auf 127.0.0.1
 - Relay: Lernen per Weiterleitung an `spam@<hostname>` / `kein-spam@<hostname>` (am besten als Anhang; nur authentifizierte Absender der eigenen Domains bzw. `learn_senders`) und Knöpfe „Spam“/„Kein Spam“ bei Relay-Mails unter *Entscheidungen*. Dafür merkt sich der Relay die Wort-Hashes jeder Mail (nicht nur der Quarantäne)
+- Relay: Die Lern-Adressen (`spam@<hostname>` …) stehen jetzt in der Übersicht, auf der Relay-Seite und in `mailguard relay status` – an `spam@<eigene Domain>` lehnt der Mailanbieter die Mail mit „User unknown“ ab
 - Relay: eigener DNS-Resolver (unbound) wird bei `mailguard relay setup` und beim Update mit eingerichtet, damit Spamhaus-Abfragen nicht als „öffentlicher Resolver“ verweigert werden; neu: `mailguard relay setup-dns`. resolv.conf wird erst umgestellt, wenn unbound nachweislich funktioniert
 - Relay-DNS-Test prüft zusätzlich, ob Postfix im Netz (nicht nur auf 127.0.0.1) lauscht und ob Spamhaus-Abfragen funktionieren
 - Relay-Zustelltest erkennt Ablehnungen wegen Blocklisten (Spamhaus & Co.) und nennt die Abhilfen

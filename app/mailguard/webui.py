@@ -478,7 +478,8 @@ class WebApp:
             body += (f"<h3>Relay (MX) <small>(letzte 7 Tage)</small></h3><div class='card'>"
                      f"<span class='badge'>{'aktiv' if relay_on else 'aus'}</span> {len(domains)} Domain(s): "
                      f"{e(', '.join(domains) or '–')}<p>{counts}</p><a href='/quarantine'>Quarantäne: {held} "
-                     f"zurückgehalten</a> · <a href='/relay'>Relay verwalten</a></div>")
+                     f"zurückgehalten</a> · <a href='/relay'>Relay verwalten</a>"
+                     f"{self._learn_addresses_html(cfg)}</div>")
 
         from mailguard.learning import Learner
         learner = Learner(db, cfg.learning if cfg else LearningConfig())
@@ -884,6 +885,17 @@ class WebApp:
 
     # -- pages: relay (MX) -------------------------------------------------------------
 
+    @staticmethod
+    def _learn_addresses_html(cfg) -> str:
+        """Where to forward misjudged mails (spam@<hostname> …) – easy to mistype as spam@<domain>."""
+        learn = cfg.relay.learn_addresses() if cfg else {}
+        if not learn:
+            return ""
+        label = {"spam": "Spam", "ham": "Kein Spam"}
+        items = " · ".join(f"{label[kind]}: <code>{e(addr)}</code>" for addr, kind in learn.items())
+        return (f"<p><small>Falsch bewertet? Weiterleiten (am besten als Anhang) an {items} – "
+                f"nicht an die Adresse unter der eigenen Domain, die kennt dein Mailanbieter nicht.</small></p>")
+
     def _domain_names(self, ini: IniEditor) -> list[str]:
         return [sec.split(":", 1)[1] for sec in ini.sections() if sec.startswith("domain:")]
 
@@ -922,7 +934,7 @@ class WebApp:
             body += "<table><tr><th>ID</th><th>An</th><th>Grund</th></tr>" + "".join(
                 f"<tr><td>{e(it['id'])}</td><td>{e(it['to'])}</td><td><small>{e(it['reason'][:200])}</small></td></tr>"
                 for it in q["deferred"][:20]) + "</table>"
-        body += "</div>"
+        body += self._learn_addresses_html(cfg) + "</div>"
 
         body += "<h3>Domains</h3><div class='grid'>"
         overview = self.db().mailbox_overview(7)

@@ -222,6 +222,10 @@ def test_relay_pages_and_domain_editor(app):
     assert r.headers["Location"] == "/relay"
     cfg = load_config(app.config_path, check_secrets=False)
     assert cfg.relay.enabled and cfg.relay.report_schedule == "daily 07:15"
+    # the learn addresses live under the hostname and are shown where people look for them
+    for page in ("/relay", "/"):
+        body = app.handle("GET", page, {}, {}, token, "10.0.0.1").body
+        assert "spam@mx.firma.de" in body and "kein-spam@mx.firma.de" in body
     r = app.handle("POST", "/relay/domain/neu.example/delete", {}, {"csrf": csrf}, token, "10.0.0.1")
     assert "[domain:neu.example]" not in open(app.config_path).read()
 
