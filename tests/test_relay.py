@@ -650,3 +650,88 @@ def test_collector_skips_relayed_mail(rcfg, rdb, dns):
     uid = w.client.deliver("INBOX", forged)
     w.handle_message("INBOX", 1, uid, forged)
     assert rdb.messages(limit=5)[0]["verdict"] == "spam"
+
+
+# --- diagnostics: listener, Spamhaus resolver, blocklist hints ------------------------------------
+
+def _relay_cfg(enabled=True, port=25, dns_servers=()):
+    from types import SimpleNamespace
+    return SimpleNamespace(relay=SimpleNamespace(enabled=enabled, port=port),
+                           general=SimpleNamespace(dns_servers=list(dns_servers)))
+
+
+def test_check_listener_detects_loopback_only():
+    from mailguard.relay.diagnose import check_listener
+    only_local = check_listener(_relay_cfg(), lan_ip=lambda: "192.168.1.5",
+                                can_connect=lambda h, p: h == "127.0.0.1")
+    assert only_local[0].ok is False and "systemctl restart postfix" in only_local[0].text
+    good = check_listener(_relay_cfg(), lan_ip=lambda: "192.168.1.5", can_connect=lambda h, p: True)
+    assert good[0].ok is True
+    down = check_listener(_relay_cfg(), lan_ip=lambda: "192.168.1.5", can_connect=lambda h, p: False)
+    assert down[0].ok is False and "läuft Postfix" in down[0].text
+    assert check_listener(_relay_cfg(enabled=False))[0].ok is None
+
+
+def test_blocklist_hint_on_spamhaus_reject():
+    from mailguard.relay.diagnose import _blocklist_hint
+    hint = _blocklist_hint("5.7.1 Client host 24.134.221.253 blocked using ZEN - see https://www.spamhaus.org/query",
+                           "isp-mail01.example")
+    assert hint is not None and hint.ok is None and "check.spamhaus.org" in hint.text and "587" in hint.text
+    assert _blocklist_hint("5.1.1 <x@y.de>: Recipient address rejected: User unknown", "mx") is None
+
+
+def test_spamhaus_status_interprets_answers(monkeypatch):
+    import dns.resolver as dr
+
+    from mailguard.relay import resolver
+
+    def fake(answers):
+        class Res:
+            def __init__(self, configure=True):
+                self.nameservers, self.lifetime = [], 0
+
+            def resolve(self, name, rtype):
+                if isinstance(answers, Exception):
+                    raise answers
+                return answers
+        monkeypatch.setattr(resolver.dns.resolver, "Resolver", Res)
+
+    fake(["127.0.0.2", "127.0.0.10", "127.0.0.4"])
+    assert resolver.spamhaus_status()[0] is True
+    fake(["127.255.255.254"])
+    assert resolver.spamhaus_status()[0] is False
+    fake(dr.NoNameservers())
+    assert resolver.spamhaus_status()[0] is None
+
+
+def test_setup_local_resolver_switches_only_when_unbound_works(tmp_path, monkeypatch):
+    from mailguard.relay import resolver
+    monkeypatch.setattr(resolver.shutil, "which", lambda name: "/usr/sbin/unbound")
+    conf = tmp_path / "resolv.conf"
+    conf.write_text("search lan\nnameserver 192.168.1.1\n")
+    pve = tmp_path / ".pve-ignore.resolv.conf"
+    calls = []
+
+    class R:
+        returncode, stdout, stderr = 0, "", ""
+
+    def run(args, **kw):
+        calls.append(args)
+        return R()
+
+    # unbound does not work: nothing is changed
+    res = resolver.setup_local_resolver(run, str(conf), str(pve), status=lambda ns=None: (False, "kaputt"), wait=0)
+    assert res[0].ok is False and conf.read_text() == "search lan\nnameserver 192.168.1.1\n" and not pve.exists()
+
+    # unbound works: resolv.conf points to it, search line kept, backup + Proxmox marker written
+    res = resolver.setup_local_resolver(run, str(conf), str(pve), status=lambda ns=None: (True, "ok"), wait=0)
+    assert all(f.ok for f in res)
+    text = conf.read_text()
+    assert "nameserver 127.0.0.1" in text and "search lan" in text and "192.168.1.1" not in text
+    assert (tmp_path / "resolv.conf.mailguard-bak").read_text().endswith("nameserver 192.168.1.1\n")
+    assert pve.exists() and ["systemctl", "try-restart", "postfix"] in calls
+
+    # second run: already set up, nothing to do
+    calls.clear()
+    res = resolver.setup_local_resolver(run, str(conf), str(pve), status=lambda ns=None: (True, "ok"), wait=0)
+    assert res[0].ok is True and calls == []

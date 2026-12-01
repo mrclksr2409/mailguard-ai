@@ -6,6 +6,7 @@ import smtplib
 import socket
 import ssl
 from dataclasses import dataclass
+from typing import Callable
 
 import dns.exception
 import dns.resolver
@@ -91,6 +92,59 @@ def check_dns(cfg, domain: str, my_ip: str | None = None) -> list[Finding]:
     return out
 
 
+def _lan_ip() -> str | None:
+    """The address of the interface that carries outgoing traffic (no packet is sent)."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))
+            return s.getsockname()[0]
+    except OSError:
+        return None
+
+
+def _can_connect(host: str, port: int, timeout: float = 3.0) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def check_listener(cfg, lan_ip: Callable[[], str | None] = _lan_ip,
+                   can_connect: Callable[[str, int], bool] = _can_connect) -> list[Finding]:
+    """Is Postfix reachable on the network interface, not only on 127.0.0.1?"""
+    relay = cfg.relay
+    if not relay.enabled:
+        return [Finding(None, "Relay ist ausgeschaltet – Postfix nimmt nur lokal Mails an")]
+    ip = lan_ip()
+    if not ip or ip.startswith("127."):
+        return [Finding(None, "Netzwerkadresse dieses Containers nicht ermittelbar – Port-Test übersprungen")]
+    if can_connect(ip, relay.port):
+        return [Finding(True, f"Postfix nimmt auf {ip}:{relay.port} Verbindungen an")]
+    if can_connect("127.0.0.1", relay.port):
+        return [Finding(False, f"Postfix lauscht nur auf 127.0.0.1:{relay.port}, nicht auf {ip} – "
+                               "von außen nicht erreichbar. Abhilfe: systemctl restart postfix")]
+    return [Finding(False, f"Postfix nimmt auf Port {relay.port} keine Verbindungen an – läuft Postfix? "
+                           "(systemctl status postfix)")]
+
+
+_BLOCKLIST_HINTS = ("spamhaus", "blocked using", "blocklist", "blacklist", "dnsbl", "rbl")
+
+
+def _blocklist_hint(text: str, host: str) -> Finding | None:
+    low = text.lower()
+    if not any(h in low for h in _BLOCKLIST_HINTS):
+        return None
+    lookup = ""
+    if "spamhaus" in low:
+        lookup = " Prüfen und Austragung beantragen: https://check.spamhaus.org (bei PBL: Selbstaustragung für " \
+                 "feste IPs)."
+    return Finding(None, f"{host} lehnt die IP dieses Anschlusses wegen einer Blockliste ab, nicht den Empfänger."
+                         f"{lookup} Dauerhaft hilft ein eigenes Reverse-DNS beim Provider (IP → hostname) oder "
+                         "eine Freigabe der IP beim Zielanbieter. Alternativ: Zustellung über Port 587 mit "
+                         "Anmeldung (deliver_username) oder delivery = imap.")
+
+
 def test_smtp_target(dom, timeout: float = 20.0) -> list[Finding]:
     out: list[Finding] = []
     host, port = dom.deliver_host, dom.deliver_port
@@ -98,7 +152,9 @@ def test_smtp_target(dom, timeout: float = 20.0) -> list[Finding]:
     try:
         s = smtplib.SMTP(host, port, timeout=timeout)
     except (OSError, smtplib.SMTPException) as exc:
-        return [Finding(False, f"Verbindung zu {host}:{port} fehlgeschlagen: {exc}")]
+        out = [Finding(False, f"Verbindung zu {host}:{port} fehlgeschlagen: {exc}")]
+        hint = _blocklist_hint(str(exc), host)
+        return out + [hint] if hint else out
     try:
         code, banner = s.ehlo(socket.getfqdn())
         out.append(Finding(True, f"Verbunden mit {host}:{port}"))
@@ -127,15 +183,27 @@ def test_smtp_target(dom, timeout: float = 20.0) -> list[Finding]:
             out.append(Finding(True, f"Empfänger {probe} wird angenommen ({code})"))
         else:
             out.append(Finding(False, f"Empfänger {probe} abgelehnt: {code} {text}"))
+            hint = _blocklist_hint(text, host)
+            if hint:
+                out.append(hint)
         s.rset()
     except (OSError, smtplib.SMTPException) as exc:
         out.append(Finding(False, f"SMTP-Fehler: {exc}"))
+        hint = _blocklist_hint(str(exc), host)
+        if hint:
+            out.append(hint)
     finally:
         try:
             s.quit()
         except Exception:
             pass
     return out
+
+
+def check_server(cfg) -> list[Finding]:
+    """Checks that concern the relay as a whole: listening on the network, Spamhaus via our DNS."""
+    from mailguard.relay.resolver import check_resolvers
+    return check_listener(cfg) + check_resolvers(cfg)
 
 
 def test_imap_targets(cfg, dom) -> list[Finding]:

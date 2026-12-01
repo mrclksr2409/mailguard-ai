@@ -481,8 +481,9 @@ Internet ──25──► Postfix (postscreen, TLS, nur eigene Domains, Empfän
 
 ### Einrichten
 
-1. Im Container einmalig: `mailguard relay setup` (installiert Postfix und die Dienste
-   `mailguard-relay` und `mailguard-relay-apply`). Bei der Installation per `create-lxc.sh` kann
+1. Im Container einmalig: `mailguard relay setup` (installiert Postfix, die Dienste
+   `mailguard-relay` und `mailguard-relay-apply` sowie einen eigenen DNS-Resolver (unbound),
+   damit Spamhaus-Abfragen funktionieren). Bei der Installation per `create-lxc.sh` kann
    das gleich mit ausgewählt werden.
 2. Im Dashboard unter **Relay**: öffentlichen Namen (`hostname`, z. B. `mx.meine-domain.de`)
    eintragen, **Domain hinzufügen**, zuerst mit **Dry-Run**, dann **Relay aktiv** setzen.
@@ -542,7 +543,8 @@ Jetzt sofort senden: `mailguard relay report`.
 
 ```bash
 mailguard relay status                   # Dienste, Domains, Warteschlange, Quarantäne
-mailguard relay check-dns [domain]       # MX, A-Record, öffentliche IP, Reverse-DNS
+mailguard relay check-dns [domain]       # Port 25 im Netz, Spamhaus-DNS, MX, A-Record, öffentliche IP, Reverse-DNS
+mailguard relay setup-dns                # eigenen DNS-Resolver (unbound) einrichten
 mailguard relay test-delivery <domain>   # Zielserver bzw. IMAP-Postfächer testen
 mailguard relay apply                    # Postfix-Konfiguration neu erzeugen (passiert automatisch)
 mailguard quarantine list                # zurückgehaltene Mails
@@ -611,12 +613,14 @@ Tag statt `main` verwenden.
 | `check-config`: „Umgebungsvariable … nicht gesetzt“ | Variable in `/etc/mailguard/mailguard.env` eintragen (`NAME=wert`) |
 | IMAP-Login schlägt fehl | Host/Port/Benutzer prüfen; bei Microsoft 365 muss IMAP mit Basic-Auth erlaubt sein |
 | Ordner `INBOX` existiert nicht | `check-config` listet die vorhandenen Ordnernamen – exakt so in `watch_folders` übernehmen |
-| Spamhaus-Warnung „verweigert die Abfrage“ | Spamhaus blockt öffentliche Resolver (1.1.1.1, 8.8.8.8, 9.9.9.9). Eigenen Resolver (z. B. Unbound) nutzen oder Spamhaus aus `dnsbl_lists` entfernen |
+| Spamhaus-Warnung „verweigert die Abfrage“ / `listed … as 127.255.255.x` im Postfix-Log | Spamhaus blockt öffentliche Resolver (1.1.1.1, 8.8.8.8, 9.9.9.9, oft auch Router/Provider). `mailguard relay setup-dns` richtet unbound ein; sonst Spamhaus aus `dnsbl_lists` entfernen |
 | Keywords werden nicht gesetzt | manche Server erlauben keine eigenen Keywords – `set_flags = false` |
 | Viele Fehlalarme | im Dry-Run mit `mailguard recent -v` die Begründungen ansehen, Gewichte unter `[weights]` anpassen, `trusted_authserv_id` setzen |
 | KI-Antworten werden verworfen | Modell zu klein oder ohne JSON-Modus; anderes Modell wählen oder `max_output_tokens` erhöhen |
 | Dienst startet nicht | `journalctl -u mailguard -e` und `mailguard check-config` |
 | Relay: Absender bekommen „451 Service unavailable“ | `mailguard-relay` läuft nicht: `systemctl status mailguard-relay`, `journalctl -u mailguard-relay -e` |
+| Relay: von außen nicht erreichbar, `ss -ltn` zeigt nur `127.0.0.1:25` | `systemctl restart postfix` (ab dieser Version passiert das beim Einschalten automatisch) |
+| Relay: Zielserver lehnt ab mit „blocked using ZEN“/Spamhaus | Die IP des Anschlusses steht auf einer Blockliste (meist PBL bei Kundenanschlüssen): auf check.spamhaus.org austragen, beim Provider eigenes Reverse-DNS setzen lassen oder Freigabe beim Zielanbieter; alternativ Port 587 mit Anmeldung |
 | Relay: Mails hängen in der Warteschlange | Dashboard → Relay zeigt den Grund; `mailguard relay test-delivery <domain>` |
 | Relay: „User unknown in relay recipient table“ | Empfänger fehlt in `mailbox_map`/`recipient_list` – oder `catchall_mailbox`/`recipients = catchall` setzen |
 | Dienst scheitert mit „namespace“-Fehlern | Container braucht `nesting=1` (Proxmox: Optionen → Features) |

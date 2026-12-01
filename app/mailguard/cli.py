@@ -751,11 +751,13 @@ def cmd_relay(args) -> int:
     action = args.action
     if action == "run":
         return _relay_run(args)
-    if action in ("apply", "setup", "cert") and os.geteuid() != 0:
+    if action in ("apply", "setup", "setup-dns", "cert") and os.geteuid() != 0:
         print(f"mailguard relay {action} muss als root ausgeführt werden", file=sys.stderr)
         return 1
     if action == "setup":
         return _relay_setup(args)
+    if action == "setup-dns":
+        return _relay_setup_dns()
     if action == "cert":
         return _relay_cert(args)
     # missing secrets of unrelated mailboxes must not stop the relay configuration
@@ -765,13 +767,17 @@ def cmd_relay(args) -> int:
     if action == "status":
         return _relay_status(cfg)
     if action == "check-dns":
-        from mailguard.relay.diagnose import check_dns, public_ip
+        from mailguard.relay.diagnose import check_dns, check_server, public_ip
         domains = [args.domain] if args.domain else [d.name for d in cfg.domains]
         if not domains:
             warn("Keine Domain konfiguriert ([domain:...])")
             return 1
         ip = public_ip()
         problems = 0
+        print(C(BOLD, "Server"))
+        for f in check_server(cfg):
+            _finding(f)
+            problems += f.ok is False
         for name in domains:
             print(C(BOLD, name))
             for f in check_dns(cfg, name, ip):
@@ -901,6 +907,7 @@ def _relay_setup(args) -> int:
             fail("Installation von Postfix fehlgeschlagen")
             return 1
     ok("Postfix installiert")
+    _relay_setup_dns()
     _install_units(["mailguard-relay.service", "mailguard-relay-apply.service", "mailguard-relay-apply.path"])
     subprocess.call(["systemctl", "enable", "--now", "mailguard-relay-apply.path"],
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -923,6 +930,15 @@ def _relay_setup(args) -> int:
     else:
         print("  Nächste Schritte: mailguard relay check-dns · mailguard relay test-delivery <domain>")
     return 0
+
+
+def _relay_setup_dns() -> int:
+    from mailguard.relay.resolver import setup_local_resolver
+    print("  Eigenen DNS-Resolver einrichten (unbound, für Spamhaus-Abfragen)…")
+    findings = setup_local_resolver()
+    for f in findings:
+        _finding(f)
+    return 1 if any(f.ok is False for f in findings) else 0
 
 
 def _relay_cert(args) -> int:
@@ -1107,6 +1123,7 @@ def build_parser() -> argparse.ArgumentParser:
     rsub = s.add_subparsers(dest="action", required=True, metavar="<aktion>")
     rsub.add_parser("run", help="Relay-Dienst starten (wird von systemd genutzt)")
     rsub.add_parser("setup", help="Postfix und Dienste installieren (root)")
+    rsub.add_parser("setup-dns", help="eigenen DNS-Resolver (unbound) für Spamhaus einrichten (root)")
     ra = rsub.add_parser("apply", help="Postfix-Konfiguration aus config.ini erzeugen (root)")
     ra.add_argument("-q", "--quiet", action="store_true")
     rc = rsub.add_parser("cert", help="Let's-Encrypt-Zertifikat für hostname holen (root, Port 80)")
@@ -1141,7 +1158,7 @@ def _drop_privileges(args) -> None:
     """When called as root, run as the service user so DB/log files keep the right owner."""
     if os.geteuid() != 0 or args.command in ("update", "version", "config", "local-llm", "web-setup"):
         return
-    if args.command == "relay" and args.action in ("apply", "setup", "cert"):
+    if args.command == "relay" and args.action in ("apply", "setup", "setup-dns", "cert"):
         return
     import pwd
     try:

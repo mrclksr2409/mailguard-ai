@@ -8,6 +8,9 @@
 - Dashboard: neue Seiten „Relay“ (Status, Warteschlange, Domains, DNS- und Zustelltest) und „Quarantäne“
 - Befehle `mailguard relay setup|apply|cert|status|check-dns|test-delivery|report`; Postfix-Konfiguration wird bei jeder Änderung der config.ini automatisch übernommen (`mailguard-relay-apply.path`)
 - Relay: Ändert sich `inet_interfaces`/`inet_protocols`, wird Postfix neu gestartet statt nur neu geladen – vorher lauschte Postfix nach dem Einschalten des Relays weiter nur auf 127.0.0.1
+- Relay: eigener DNS-Resolver (unbound) wird bei `mailguard relay setup` und beim Update mit eingerichtet, damit Spamhaus-Abfragen nicht als „öffentlicher Resolver“ verweigert werden; neu: `mailguard relay setup-dns`. resolv.conf wird erst umgestellt, wenn unbound nachweislich funktioniert
+- Relay-DNS-Test prüft zusätzlich, ob Postfix im Netz (nicht nur auf 127.0.0.1) lauscht und ob Spamhaus-Abfragen funktionieren
+- Relay-Zustelltest erkennt Ablehnungen wegen Blocklisten (Spamhaus & Co.) und nennt die Abhilfen
 - Installer: Relay-Modus optional mitinstallieren (`MG_RELAY=1`)
 - Vom Relay bewertete Mails tragen einen signierten Header `X-Mailguard-Verdict`; der IMAP-Filter prüft sie nicht doppelt. Gefälschte `X-Mailguard-*`-Header werden bei der Annahme entfernt
 - Web-Dashboard auf Port 8080 (Dienst `mailguard-web`, Login mit Passwort): Übersicht, Entscheidungen, Lernstand, Reputation, Allow-/Blocklisten, Postfächer und alle Einstellungen bearbeiten, config.ini-Editor, Log. Befehle `mailguard web-setup` und `mailguard web-password`

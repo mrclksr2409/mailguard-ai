@@ -1026,7 +1026,8 @@ class WebApp:
             dom = cfg.domain(name)
             if dom is None:
                 raise ValueError("Domain nicht in der gespeicherten Konfiguration")
-            findings = diagnose.check_dns(cfg, name) if what == "dns" else diagnose.test_delivery(cfg, dom)
+            findings = (diagnose.check_server(cfg) + diagnose.check_dns(cfg, name) if what == "dns"
+                        else diagnose.test_delivery(cfg, dom))
         except Exception as exc:
             self.flash(sess, "err", f"Prüfung fehlgeschlagen: {e(exc)}")
             return redirect(f"/relay/domain/{quote(name)}")

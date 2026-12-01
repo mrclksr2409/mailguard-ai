@@ -137,6 +137,7 @@ if [[ -f /etc/systemd/system/mailguard-relay.service ]]; then
     fi
   done
   run "$MG_HOME/venv/bin/mailguard" relay apply --quiet || msg_warn "Postfix-Konfiguration konnte nicht übernommen werden"
+  run "$MG_HOME/venv/bin/mailguard" relay setup-dns || msg_warn "Eigener DNS-Resolver nicht eingerichtet – mailguard relay setup-dns"
   run systemctl restart mailguard-relay || msg_warn "mailguard-relay startet nicht – journalctl -u mailguard-relay"
   msg_ok "Relay-Dienst aktualisiert"
 fi
