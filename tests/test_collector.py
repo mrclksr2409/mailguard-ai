@@ -347,3 +347,33 @@ def test_check_uses_one_fetch_not_one_search_per_mail(worker):
     w.check_moved_items(force=True)
     assert ("search_header", "Spam") not in w.client.log   # nothing missing -> no per-mail search
     assert ("search_since", "Spam") in w.client.log
+
+
+class BrokenLLM:
+    enabled = True
+
+    def __init__(self):
+        self.works = False
+
+    def classify(self, msg, reasons):
+        if not self.works:
+            return None, "KI-Fehler: down"
+        from mailguard.llm.base import LLMResult
+        return LLMResult(classification="ham", confidence=0.9, summary="ok", indicators=[],
+                         language_quality="gut"), ""
+
+
+def test_llm_required_leaves_mail_for_next_cycle(worker, config, db):
+    config.scoring.llm_scope = "not_spam"
+    config.scoring.llm_required = True
+    llm = BrokenLLM()
+    w = worker(llm=llm)
+    w.process_folder("INBOX")
+    w.client.deliver("INBOX", load_sample("ham_newsletter.eml"))
+    w.client.deliver("INBOX", load_sample("dmarc_reject_spoof.eml"))
+    assert w.process_folder("INBOX") == 0
+    assert db.get_state("test", "INBOX") == (1, 0) and db.recent(5) == []
+    llm.works = True
+    assert w.process_folder("INBOX") == 2
+    rows = {r["verdict"]: r for r in db.recent(5)}
+    assert rows["ham"]["llm_class"] == "ham"

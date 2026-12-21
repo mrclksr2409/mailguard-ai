@@ -55,11 +55,18 @@ class GeneralConfig:
     retention_days: int = 90
 
 
+LLM_SCOPES = ("grayzone", "not_spam", "all")
+
+
 @dataclass
 class ScoringConfig:
     ham_below: float = 3.0
     spam_from: float = 8.0
-    llm_on_grayzone_only: bool = True
+    llm_on_grayzone_only: bool = True  # deprecated, only read when llm_scope is not set
+    # which stage-1 results go to the LLM: grayzone | not_spam | all
+    llm_scope: str = "grayzone"
+    # no delivery without an LLM verdict: on LLM failure the mail is retried later
+    llm_required: bool = False
     llm_weight: float = 6.0
     phishing_confidence: float = 0.8
     weights: dict[str, float] = field(default_factory=dict)
@@ -473,9 +480,14 @@ def load_config(path: str = DEFAULT_CONFIG_PATH, *, check_secrets: bool = True) 
         ham_below=s.float("ham_below", 3.0),
         spam_from=s.float("spam_from", 8.0),
         llm_on_grayzone_only=s.bool("llm_on_grayzone_only", True),
+        llm_required=s.bool("llm_required", False),
         llm_weight=s.float("llm_weight", 6.0),
         phishing_confidence=s.float("phishing_confidence", 0.8),
     )
+    scope_default = "grayzone" if scoring.llm_on_grayzone_only else "all"
+    scoring.llm_scope = s.str("llm_scope", scope_default).strip().lower() or scope_default
+    if scoring.llm_scope not in LLM_SCOPES:
+        problems.append(f"[scoring] llm_scope: erlaubt sind {', '.join(LLM_SCOPES)}")
     if scoring.ham_below >= scoring.spam_from:
         problems.append("[scoring] ham_below muss kleiner als spam_from sein")
     if not 0 <= scoring.phishing_confidence <= 1:

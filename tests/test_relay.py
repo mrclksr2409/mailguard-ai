@@ -341,7 +341,7 @@ class SlowLLM:
 
 def test_time_budget_falls_back_to_stage1(runtime, rcfg):
     rcfg.relay.smtp_time_budget = 1
-    rcfg.scoring.llm_on_grayzone_only = False
+    rcfg.scoring.llm_scope = "all"
     rt = runtime(llm=SlowLLM(3))
     start = time.monotonic()
     s, res, progress = run_session(rt, ["chef@firma.de"], HAM_HEADERS)
@@ -351,7 +351,7 @@ def test_time_budget_falls_back_to_stage1(runtime, rcfg):
 
 
 def test_llm_within_budget_is_used(runtime, rcfg):
-    rcfg.scoring.llm_on_grayzone_only = False
+    rcfg.scoring.llm_scope = "all"
     rt = runtime(llm=SlowLLM(0))
     _, res, _ = run_session(rt, ["chef@firma.de"], HAM_HEADERS)
     assert res.reply == "replycode"  # phishing -> reject for firma.de
@@ -958,3 +958,38 @@ def test_dashboard_learn_buttons(config_file, tmp_path):
         assert r.headers["Location"] == "/messages"
     finally:
         app.close()
+
+
+class BrokenLLM:
+    enabled = True
+
+    def classify(self, msg, reasons):
+        return None, "KI-Fehler: down"
+
+
+def test_llm_required_defers_with_451(runtime, rcfg, rdb):
+    rcfg.scoring.llm_scope = "not_spam"
+    rcfg.scoring.llm_required = True
+    rt = runtime(llm=BrokenLLM())
+    _, res, _ = run_session(rt, ["chef@firma.de"], HAM_HEADERS)
+    assert res.reply == "replycode" and res.code.startswith("451 4.7.1")
+    assert rdb.messages(limit=5) == []  # retries must not pile up as decisions
+
+
+def test_llm_required_time_budget_defers(runtime, rcfg):
+    rcfg.relay.smtp_time_budget = 1
+    rcfg.scoring.llm_scope = "not_spam"
+    rcfg.scoring.llm_required = True
+    rt = runtime(llm=SlowLLM(3))
+    _, res, _ = run_session(rt, ["chef@firma.de"], HAM_HEADERS)
+    assert res.reply == "replycode" and res.code.startswith("451")
+
+
+def test_llm_required_dry_run_still_delivers(runtime, rcfg, rdb):
+    rcfg.scoring.llm_scope = "not_spam"
+    rcfg.scoring.llm_required = True
+    rcfg.domain("firma.de").dry_run = True
+    rt = runtime(llm=BrokenLLM())
+    _, res, _ = run_session(rt, ["chef@firma.de"], HAM_HEADERS)
+    assert res.reply == "continue"
+    assert "Dry-Run: trotzdem zugestellt" in str(rdb.messages(limit=1)[0]["reasons"])

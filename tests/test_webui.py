@@ -78,7 +78,7 @@ def test_settings_save_and_validation(app):
     token, csrf = login(app)
     before = Path(app.config_path).read_text(encoding="utf-8")
     form = {"csrf": csrf, "section": "scoring", "ham_below": "3", "spam_from": "9",
-            "llm_on_grayzone_only": "on", "llm_weight": "6", "phishing_confidence": "0.8"}
+            "llm_scope": "grayzone", "llm_weight": "6", "phishing_confidence": "0.8"}
     app.handle("POST", "/settings", {}, form, token, "10.0.0.1")
     text = Path(app.config_path).read_text(encoding="utf-8")
     assert load_config(app.config_path).scoring.spam_from == 9

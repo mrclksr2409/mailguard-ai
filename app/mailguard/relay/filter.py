@@ -155,6 +155,12 @@ class RelaySession:
 
         verdict = self._evaluate(msg, progress)
 
+        if verdict.llm_missing:
+            live = [r for r in self.env.rcpts if (d := cfg.domain(_domain(r))) is not None and not d.dry_run]
+            if live:
+                return self._defer(msg, verdict, start)
+            verdict.llm_note += " – Dry-Run: trotzdem zugestellt"
+
         result = Result()
         result.delete_headers = self._foreign_headers()
 
@@ -215,6 +221,22 @@ class RelaySession:
                  extra={"fields": {"relay": primary, "verdict": verdict.category, "score": verdict.score,
                                    "action": action_desc, "queue_id": self.env.queue_id}})
         return result
+
+    def _defer(self, msg, verdict: Verdict, start: float) -> Result:
+        """llm_required: no LLM verdict yet -> 451, the sender's server tries again later."""
+        # only logged: every retry would otherwise show up as a separate decision in the statistics
+        primary = _domain(self.env.rcpts[0]) if self.env.rcpts else "?"
+        log.warning("%s %s: ohne KI-Urteil nicht zugestellt (%s) – Absender soll es später erneut "
+                    "versuchen (Stufe 1: %s, Score %g) von %s an %s [%.1fs]",
+                    self.env.queue_id or "-", self.env.client_ip or "?", verdict.llm_note or "KI fehlt",
+                    VERDICT_LABELS[verdict.category], verdict.stage1_score,
+                    msg.from_addr or self.env.mail_from or "?", ", ".join(self.env.rcpts),
+                    time.monotonic() - start,
+                    extra={"fields": {"relay": primary, "verdict": verdict.category, "score": verdict.stage1_score,
+                                      "action": "tempfail:KI", "queue_id": self.env.queue_id}})
+        return Result(reply="replycode",
+                      code="451 4.7.1 Nachricht konnte noch nicht geprueft werden, bitte spaeter erneut "
+                           "versuchen / message not yet checked, please try again later")
 
     def _learn_mail(self, msg, labels: list[str]) -> None:
         """A forward to spam@/kein-spam@<hostname>: authenticate the sender (stage 1 only), then learn."""

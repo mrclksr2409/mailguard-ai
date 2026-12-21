@@ -33,6 +33,10 @@ TRASH_NAMES = {"trash", "papierkorb", "gelöschte elemente", "gelöschte objekte
                "deleted messages", "gelöscht", "deleted", "bin"}
 
 
+class LLMVerdictMissing(Exception):
+    """llm_required is set but the LLM could not judge the mail - leave it for the next cycle."""
+
+
 @dataclass
 class Services:
     config: Config
@@ -231,6 +235,11 @@ class MailboxWorker(threading.Thread):
                     else:
                         self.handle_message(folder, uidvalidity, uid, raw)
                         count += 1
+                except LLMVerdictMissing as exc:
+                    # stop here without advancing the state: this and all later mails come again
+                    self.log.warning("UID %d %s: ohne KI-Urteil nicht bewertet (%s) – neuer Versuch beim "
+                                     "nächsten Durchlauf", uid, folder, exc)
+                    return count
                 except Exception:
                     # a single broken mail must never block the mailbox
                     self.log.exception("Fehler bei UID %d in %s – übersprungen", uid, folder)
@@ -280,6 +289,8 @@ class MailboxWorker(threading.Thread):
 
         ctx = self.s.check_context()
         verdict = evaluate(msg, ctx, self.s.llm)
+        if verdict.llm_missing:
+            raise LLMVerdictMissing(verdict.llm_note or "KI fehlt")
         planned = actions.planned_action(self.mb, verdict)
         if self.mb.dry_run:
             action = f"dry-run:{planned}"

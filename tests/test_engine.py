@@ -109,8 +109,51 @@ def test_blocklist_is_decisive(ctx, config, db):
 
 
 def test_llm_always_when_configured(ctx, config, db):
-    config.scoring.llm_on_grayzone_only = False
+    config.scoring.llm_scope = "all"
     provider = FakeProvider('{"classification":"ham","confidence":0.5,"indicators":[],'
                             '"language_quality":"gut","summary":"ok"}')
     evaluate(parse_message(load_sample("ham_newsletter.eml")), ctx, gate(config, db, provider))
     assert len(provider.calls) == 1
+
+
+HAM_JSON = ('{"classification":"ham","confidence":0.9,"indicators":[],'
+            '"language_quality":"gut","summary":"ok"}')
+
+
+def test_scope_not_spam_asks_for_ham_but_not_for_spam(ctx, config, db):
+    config.scoring.llm_scope = "not_spam"
+    provider = FakeProvider(HAM_JSON)
+    v = evaluate(parse_message(load_sample("ham_newsletter.eml")), ctx, gate(config, db, provider))
+    assert len(provider.calls) == 1 and v.llm is not None and v.category == HAM
+    evaluate(parse_message(load_sample("dmarc_reject_spoof.eml")), ctx, gate(config, db, provider))
+    assert len(provider.calls) == 1  # clear spam -> no API call
+
+
+def test_scope_grayzone_skips_ham(ctx, config, db):
+    provider = FakeProvider(HAM_JSON)
+    evaluate(parse_message(load_sample("ham_newsletter.eml")), ctx, gate(config, db, provider))
+    assert provider.calls == []
+
+
+def test_llm_required_marks_missing_verdict(ctx, config, db):
+    config.scoring.llm_scope = "not_spam"
+    config.scoring.llm_required = True
+    v = evaluate(parse_message(load_sample("ham_newsletter.eml")), ctx,
+                 gate(config, db, FakeProvider(error=LLMError("timeout"))))
+    assert v.llm_missing and "timeout" in v.llm_note
+    v = evaluate(parse_message(load_sample("ham_newsletter.eml")), ctx, gate(config, db, FakeProvider(HAM_JSON)))
+    assert not v.llm_missing
+    # skipped LLM (e.g. relay time budget) counts as missing, too
+    v = evaluate(parse_message(load_sample("ham_newsletter.eml")), ctx, gate(config, db, FakeProvider(HAM_JSON)),
+                 use_llm=False)
+    assert v.llm_missing
+
+
+def test_llm_required_never_holds_back_spam_or_works_without_llm(ctx, config, db):
+    config.scoring.llm_scope = "all"
+    config.scoring.llm_required = True
+    v = evaluate(parse_message(load_sample("dmarc_reject_spoof.eml")), ctx,
+                 gate(config, db, FakeProvider(error=LLMError("down"))))
+    assert v.category in (SPAM, PHISHING) and not v.llm_missing
+    v = evaluate(parse_message(load_sample("ham_newsletter.eml")), ctx)  # provider none
+    assert v.category == HAM and not v.llm_missing

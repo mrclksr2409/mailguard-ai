@@ -30,6 +30,9 @@ class Verdict:
     llm_used: bool = False
     llm_note: str = ""
     decisive: str = ""
+    # llm_required is set and the LLM should have judged this mail but could not:
+    # the caller must not deliver it now (relay: 451, mailbox: retry next cycle)
+    llm_missing: bool = False
 
     @property
     def tags(self) -> set[str]:
@@ -71,6 +74,15 @@ def _categorize(score: float, ham_below: float, spam_from: float) -> str:
     return SUSPECT
 
 
+def wants_llm(category: str, scope: str) -> bool:
+    """Whether a stage-1 result goes to the LLM under the configured llm_scope."""
+    if scope == "all":
+        return True
+    if scope == "not_spam":
+        return category != SPAM
+    return category == SUSPECT
+
+
 def evaluate(msg: ParsedMessage, ctx: CheckContext, llm: LLMGate | None = None,
              force_llm: bool = False, use_llm: bool = True) -> Verdict:
     cfg = ctx.config.scoring
@@ -87,13 +99,16 @@ def evaluate(msg: ParsedMessage, ctx: CheckContext, llm: LLMGate | None = None,
         verdict.category, verdict.decisive = HAM, "Allowlist"
         return verdict
 
-    ask_llm = use_llm and llm is not None and llm.enabled and (
-        force_llm or not cfg.llm_on_grayzone_only or verdict.category == SUSPECT
-    )
-    if ask_llm:
+    llm_on = llm is not None and llm.enabled
+    wanted = llm_on and (force_llm or wants_llm(verdict.category, cfg.llm_scope))
+    # a mail stage 1 already calls spam is never delivered as clean - no need to hold it back
+    must_judge = wanted and cfg.llm_required and verdict.category != SPAM
+    if wanted and use_llm:
         result, note = llm.classify(msg, verdict.scoring_reasons())
         verdict.llm_used = True
         verdict.llm_note = note
+        if result is None and must_judge:
+            verdict.llm_missing = True
         if result is not None:
             verdict.llm = result
             delta = _LLM_DIRECTION.get(result.classification, 0.0) * cfg.llm_weight * result.confidence
@@ -106,8 +121,9 @@ def evaluate(msg: ParsedMessage, ctx: CheckContext, llm: LLMGate | None = None,
                 verdict.category = PHISHING
                 verdict.decisive = "KI: Phishing mit hoher Confidence"
                 return verdict
-    elif verdict.category == SUSPECT and llm is not None and llm.enabled and not use_llm:
+    elif wanted:
         verdict.llm_note = "KI-Analyse übersprungen"
+        verdict.llm_missing = must_judge
 
     if verdict.category == SPAM and TAG_PHISHING in tags:
         verdict.category = PHISHING

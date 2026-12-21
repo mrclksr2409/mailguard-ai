@@ -29,7 +29,7 @@ from mailguard.config import (
     CHECK_NAMES, ChecksConfig, ConfigError, DomainConfig, GeneralConfig, LearningConfig, LLMConfig,
     MailboxConfig, NotifyConfig, RelayConfig, ScoringConfig, load_config,
 )
-from mailguard.configui import CHECK_LABELS, PROVIDER_LABELS, env_name_for, validate_state
+from mailguard.configui import CHECK_LABELS, LLM_SCOPE_LABELS, PROVIDER_LABELS, env_name_for, validate_state
 from mailguard.engine import VERDICT_LABELS
 from mailguard.inifile import EnvEditor, IniEditor, atomic_write
 from mailguard.webicons import icon
@@ -84,7 +84,8 @@ SETTINGS: list[tuple[str, str, list[tuple]]] = [
     ("scoring", "Schwellenwerte", [
         ("ham_below", "Ham unter Score", "float", None),
         ("spam_from", "Spam ab Score", "float", None),
-        ("llm_on_grayzone_only", "KI nur in der Grauzone fragen", "bool", None),
+        ("llm_scope", "Welche Mails die KI bewertet", "choice", ["grayzone", "not_spam", "all"]),
+        ("llm_required", "Keine Mail ohne KI-Urteil (bei KI-Ausfall später erneut prüfen)", "bool", None),
         ("llm_weight", "Gewicht des KI-Ergebnisses", "float", None),
         ("phishing_confidence", "Phishing-Ordner ab KI-Confidence (0–1)", "float", None),
     ]),
@@ -187,6 +188,7 @@ CHOICE_LABELS = {
     "list": "feste Liste",
     "catchall": "alle annehmen",
     "tempfail": "Absender soll es später erneut versuchen (empfohlen)",
+    **LLM_SCOPE_LABELS,
     "accept": "ungefiltert annehmen",
     "ssl": "SSL/TLS (meist Port 993)",
     "starttls": "STARTTLS (meist Port 143)",
@@ -1127,6 +1129,8 @@ class WebApp:
                 values[key] = _bool(raw or "", d is True or str(d).lower() == "true")
             else:
                 values[key] = raw if raw is not None else default_for(section, key)
+        if section == "scoring" and ini.get(section, "llm_scope", None) is None:
+            values["llm_scope"] = _legacy_llm_scope(ini)
         return values, secret_set
 
     def page_settings(self, sess: dict, method: str, form: dict, parts: list[str]) -> Response:
@@ -1156,8 +1160,12 @@ class WebApp:
                         ini.set(section, key, value)
                     continue
                 value = form.get(key, "").strip()
+                if section == "scoring" and key == "llm_scope" and current is None:
+                    current = _legacy_llm_scope(ini)
                 if value != (current if current is not None else str(default_for(section, key))):
                     ini.set(section, key, value)
+            if section == "scoring" and ini.get(section, "llm_scope", None) is not None:
+                ini.delete(section, "llm_on_grayzone_only")  # replaced by llm_scope
             problems = self.save(ini, env)
             if problems:
                 self.flash(sess, "err", "Nicht gespeichert:<br>" + "<br>".join(e(p) for p in problems))
@@ -1725,6 +1733,11 @@ class WebApp:
 
 
 # --- rendering helpers ------------------------------------------------------------------
+
+def _legacy_llm_scope(ini: IniEditor) -> str:
+    """llm_scope as the old option llm_on_grayzone_only implies it."""
+    return "grayzone" if _bool(ini.get("scoring", "llm_on_grayzone_only", None) or "", True) else "all"
+
 
 def _bool(value: str, default: bool) -> bool:
     v = (value or "").strip().lower()

@@ -70,3 +70,18 @@ def test_missing_example_keys(config_file):
     missing = missing_example_keys(config_file(), str(ROOT / "config" / "config.example.ini"))
     assert "[general] log_format" in missing
     assert not any(m.startswith("[mailbox") for m in missing)
+
+
+def test_llm_scope_and_legacy_option(config_file):
+    path = config_file()
+    text = Path(path).read_text(encoding="utf-8")
+    assert load_config(path).scoring.llm_scope == "grayzone"
+    Path(path).write_text(text.replace("[scoring]\n", "[scoring]\nllm_on_grayzone_only = false\n", 1), encoding="utf-8")
+    assert load_config(path).scoring.llm_scope == "all"
+    Path(path).write_text(text.replace("[scoring]\n", "[scoring]\nllm_on_grayzone_only = false\n"
+                                       "llm_scope = not_spam\nllm_required = true\n", 1), encoding="utf-8")
+    cfg = load_config(path)
+    assert cfg.scoring.llm_scope == "not_spam" and cfg.scoring.llm_required
+    Path(path).write_text(text.replace("[scoring]\n", "[scoring]\nllm_scope = immer\n", 1), encoding="utf-8")
+    with pytest.raises(ConfigError, match="llm_scope"):
+        load_config(path)

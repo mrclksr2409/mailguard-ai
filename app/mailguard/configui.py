@@ -51,6 +51,12 @@ PROVIDER_LABELS = {
     "openai_compatible": "OpenAI-kompatibel (vLLM, LM Studio, …)",
 }
 
+LLM_SCOPE_LABELS = {
+    "grayzone": "nur Grauzone (spart Anfragen)",
+    "not_spam": "alle außer eindeutigem Spam (Ham + Grauzone)",
+    "all": "alle Mails, auch eindeutiger Spam",
+}
+
 
 class Cancelled(Exception):
     pass
@@ -768,7 +774,8 @@ class ConfigUI:
             items = [
                 ("ham_below", f"Ham unter Score:        {self.get(sec, 'ham_below', num(d.ham_below))}"),
                 ("spam_from", f"Spam ab Score:          {self.get(sec, 'spam_from', num(d.spam_from))}"),
-                ("llm_on_grayzone_only", f"KI nur in der Grauzone: {_yn(self.get_bool(sec, 'llm_on_grayzone_only', True))}"),
+                ("llm_scope", f"KI bewertet:            {LLM_SCOPE_LABELS.get(self._llm_scope(), '?')}"),
+                ("llm_required", f"Keine Mail ohne KI-Urteil: {_yn(self.get_bool(sec, 'llm_required', False))}"),
                 ("llm_weight", f"Gewicht des KI-Ergebnisses: {self.get(sec, 'llm_weight', num(d.llm_weight))}"),
                 ("phishing_confidence", f"Phishing-Ordner ab KI-Confidence: {self.get(sec, 'phishing_confidence', num(d.phishing_confidence))}"),
             ]
@@ -781,8 +788,16 @@ class ConfigUI:
             elif choice == "phishing_confidence":
                 self.edit_number(sec, choice, "Confidence zwischen 0 und 1:", num(d.phishing_confidence),
                                  kind=float, minimum=0, maximum=1)
-            elif choice == "llm_on_grayzone_only":
-                self.toggle(sec, choice, True)
+            elif choice == "llm_scope":
+                if self.choose(sec, choice, "Welche Mails soll die KI bewerten?", LLM_SCOPE_LABELS, self._llm_scope()):
+                    self.ini.delete(sec, "llm_on_grayzone_only")  # replaced by llm_scope
+                    self.dirty = True
+            elif choice == "llm_required":
+                self.toggle(sec, choice, False)
+
+    def _llm_scope(self) -> str:
+        legacy = "grayzone" if self.get_bool("scoring", "llm_on_grayzone_only", True) else "all"
+        return self.get("scoring", "llm_scope", legacy)
 
     # -- notify ----------------------------------------------------------------
 

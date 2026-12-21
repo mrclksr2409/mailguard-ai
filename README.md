@@ -76,13 +76,27 @@ Jede Prüfung vergibt Punkte (positiv = verdächtig, negativ = vertrauenswürdig
 
 **Stufe 2 – KI-Analyse**
 
-Nur Mails in der **Grauzone** (Default: Score 3 bis 8) gehen an die KI. Eindeutige Fälle
-(z. B. DMARC-Fail bei `p=reject`, mehrere DNSBL-Treffer, Allowlist) werden ohne API-Aufruf
-entschieden – das spart Kosten und reduziert, welche Inhalte das Haus verlassen.
+Welche Mails an die KI gehen, legt `llm_scope` im Abschnitt `[scoring]` fest:
+
+| `llm_scope` | KI bewertet |
+|---|---|
+| `grayzone` (Default) | nur die **Grauzone** (Default: Score 3 bis 8). Eindeutige Fälle (z. B. DMARC-Fail bei `p=reject`, mehrere DNSBL-Treffer) werden ohne API-Aufruf entschieden – das spart Kosten und reduziert, welche Inhalte das Haus verlassen |
+| `not_spam` | jede Mail, die Stufe 1 nicht schon als Spam aussortiert – also auch alle Mails, die die technischen Prüfungen bestanden haben |
+| `all` | alle Mails, auch eindeutiger Spam |
+
+Allow- und Blocklist entscheiden immer ohne KI.
 
 Unterstützte Anbieter: **IONOS AI Model Hub**, **OpenAI**, **Anthropic (Claude)** und alles mit
 OpenAI-kompatibler API (**Ollama**, vLLM, LM Studio). Fällt die KI aus oder ist das Tageslimit
 erreicht, entscheidet allein Stufe 1 – keine Mail bleibt hängen.
+
+Soll **keine Mail ohne KI-Urteil** durchkommen, setze `llm_required = true`. Kann die KI eine Mail
+dann nicht bewerten (Fehler, Zeitüberschreitung, Tageslimit), wird sie nicht nach Stufe 1
+zugestellt, sondern später erneut geprüft: Der Relay lehnt sie vorläufig mit `451` ab (der
+Absender stellt automatisch erneut zu), der Postfach-Modus lässt sie bis zum nächsten Durchlauf
+unbearbeitet im Posteingang. Domains im Dry-Run stellen trotzdem zu. Was Stufe 1 schon als Spam
+einstuft, wird nie zurückgehalten. Wichtig: `daily_request_limit` so hoch setzen, dass es für alle
+Mails eines Tages reicht – sonst stockt die Annahme, bis der Tag vorbei ist.
 
 **Entscheidung**
 
@@ -174,8 +188,9 @@ systemd-Unit und den Befehl `mailguard` an. Vorhandene Konfiguration und Datenba
 ## Lokales KI-Modell
 
 Statt eines Cloud-Anbieters kann mailguard ein kleines Sprachmodell lokal über
-[Ollama](https://ollama.com) nutzen. Eine Grafikkarte ist nicht nötig: Die KI bewertet nur Mails in
-der Grauzone, da darf eine Antwort auch 20–60 Sekunden dauern.
+[Ollama](https://ollama.com) nutzen. Eine Grafikkarte ist nicht nötig: Die KI bewertet standardmäßig nur
+Mails in der Grauzone, da darf eine Antwort auch 20–60 Sekunden dauern. Mit `llm_scope = not_spam`
+geht fast jede Mail an die KI – dann auf die Rechenzeit pro Mail achten.
 
 **Bei der Installation mit dem Einzeiler:** Das Menü fragt, ob das lokale Modell
 mitinstalliert werden soll (Standard: ja). Dann werden die Container-Ressourcen automatisch
@@ -535,7 +550,9 @@ Default: Verdacht markieren, Spam und Phishing in die Quarantäne. Im **Dry-Run*
 zugestellt und nur markiert; im Log steht, was passiert wäre (`dry-run:quarantine`).
 
 Die KI-Stufe läuft auch im Relay-Modus, aber höchstens `smtp_time_budget` Sekunden (Default 60),
-damit der Absender nicht zu lange wartet. Dauert es länger, entscheidet Stufe 1.
+damit der Absender nicht zu lange wartet. Dauert es länger, entscheidet Stufe 1 – mit
+`llm_required = true` wird die Mail stattdessen vorläufig abgelehnt (`451`) und vom Absender später
+erneut zugestellt. Solche Fälle stehen nur im Log („ohne KI-Urteil nicht zugestellt“).
 
 ### Quarantänebericht
 
