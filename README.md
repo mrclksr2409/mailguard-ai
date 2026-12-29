@@ -615,8 +615,8 @@ der Konfiguration, was laufen soll und was wirklich läuft (`mailguard-heal.time
   Benachrichtigung – einmal, wenn das Problem bei der nächsten Prüfung noch besteht, und einmal, wenn es behoben ist.
 
 Dienste, die mit `systemctl disable --now …` abgeschaltet wurden, bleiben aus. Den Relay schaltet man im
-Dashboard ab (`[relay] enabled = false`). Selbstheilung ganz abschalten:
-`systemctl mask --now mailguard-heal.timer mailguard-heal.path`.
+Dashboard ab (`[relay] enabled = false`). Selbstheilung ganz abschalten
+(das nächste Update schaltet sie wieder ein): `systemctl disable --now mailguard-heal.timer mailguard-heal.path`.
 
 Lehnt der Zielserver wegen einer Blockliste, des HELO-Namens oder fehlendem Reverse-DNS **uns** ab, behandelt
 Postfix das als vorübergehend: Mails bleiben in der Warteschlange bzw. beim Absender und gehen nicht verloren.

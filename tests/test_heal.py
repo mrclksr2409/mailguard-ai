@@ -379,3 +379,10 @@ def test_a_single_failed_dns_lookup_is_not_reported(db, rcfg):  # noqa: F811
     for t in range(10_000, 11_000, 180):
         heal.record(db, rcfg, _report(), box, now=t, deep=lambda cfg: results.pop(0))
     assert not results and not box.sent
+
+
+def test_masked_units_are_not_overwritten(world, tmp_path):
+    target = tmp_path / "null"
+    target.write_bytes(b"")
+    (Path(world.unit_dir) / "mailguard-relay.service").symlink_to(target)
+    assert world.install_units(["mailguard-relay.service"]) == [] and target.read_bytes() == b""

@@ -187,6 +187,8 @@ class System:
                 wanted = src.read_bytes()
             except OSError:
                 continue
+            if dst.is_symlink():             # masked or linked on purpose – never write through it
+                continue
             if not dst.exists() or dst.read_bytes() != wanted:
                 dst.write_bytes(wanted)
                 dst.chmod(0o644)
