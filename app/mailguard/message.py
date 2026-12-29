@@ -5,6 +5,7 @@ from __future__ import annotations
 import email
 import email.policy
 import email.utils
+import hashlib
 import ipaddress
 import re
 from dataclasses import dataclass, field
@@ -131,6 +132,15 @@ class ParsedMessage:
 
     def headers(self, name: str) -> list[str]:
         return [str(v) for v in (self.msg.get_all(name) or [])]
+
+    def fingerprint(self) -> str:
+        """Identifies this delivered copy: every delivery adds its own Received lines (time, queue ID),
+        moving a mail between folders keeps them. Empty if there are none."""
+        received = self.headers("Received")
+        if not received:
+            return ""
+        parts = [" ".join(v.split()) for v in (*received, self.message_id, self.header("Date"))]
+        return hashlib.sha256("\n".join(parts).encode("utf-8", "replace")).hexdigest()[:32]
 
     def first_external_hop(self, trusted_networks: list[str] | None = None) -> ReceivedHop | None:
         """First Received hop (top-down) with a public IP outside trusted networks."""

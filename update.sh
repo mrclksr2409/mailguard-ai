@@ -46,6 +46,27 @@ git_cmd() {
   fi
 }
 
+# Which commit the installed Python package was built from. HEAD alone says nothing about it: after an
+# interrupted update the source is new while the venv still runs the old code.
+STAMP="$MG_HOME/venv/.mailguard-commit"
+
+install_package() {
+  # leftovers of earlier builds would end up in the new package
+  rm -rf "$MG_HOME/build" "$MG_HOME"/app/*.egg-info
+  "$MG_HOME/venv/bin/pip" install --upgrade "$MG_HOME" \
+    && "$MG_HOME/venv/bin/pip" install --force-reinstall --no-deps "$MG_HOME" \
+    && git -C "$MG_HOME" rev-parse HEAD >"$STAMP"
+}
+
+heal_pause()  { systemctl stop mailguard-heal.timer mailguard-heal.path >>"$LOG_FILE" 2>&1 || true; }
+heal_resume() {
+  if [[ -f "$MG_HOME/systemd/mailguard-heal.timer" ]]; then
+    systemctl start mailguard-heal.timer mailguard-heal.path >>"$LOG_FILE" 2>&1 || true
+  else  # downgrade to a version without self-healing
+    systemctl disable --now mailguard-heal.timer mailguard-heal.path >>"$LOG_FILE" 2>&1 || true
+  fi
+}
+
 OLD_COMMIT=$(git rev-parse HEAD)
 OLD_VERSION=$("$MG_HOME/venv/bin/mailguard" version 2>/dev/null | awk '{print $2}' || echo "?")
 WAS_ACTIVE=0
@@ -55,8 +76,10 @@ rollback() {
   msg_err "Update fehlgeschlagen – Details: $LOG_FILE"
   msg_info "Stelle vorherige Version $OLD_VERSION wieder her"
   git checkout --force --quiet "$OLD_COMMIT" >>"$LOG_FILE" 2>&1 || true
-  "$MG_HOME/venv/bin/pip" install --upgrade "$MG_HOME" >>"$LOG_FILE" 2>&1 || true
+  install_package >>"$LOG_FILE" 2>&1 || true
   [[ $WAS_ACTIVE -eq 1 ]] && systemctl start mailguard >>"$LOG_FILE" 2>&1 || true
+  systemctl try-restart mailguard-relay mailguard-web >>"$LOG_FILE" 2>&1 || true
+  heal_resume
   msg_warn "Vorherige Version wiederhergestellt (Datenbank-Backup unter $DATA_DIR/backups)"
   exit 1
 }
@@ -93,9 +116,15 @@ NEW_COMMIT=$(git rev-parse HEAD)
 msg_ok "Quellcode auf Stand $(git describe --tags --always)"
 
 if [[ "$NEW_COMMIT" == "$OLD_COMMIT" ]]; then
-  trap - ERR
-  msg_ok "Bereits aktuell – nichts zu tun"
-  exit 0
+  if [[ "$(cat "$STAMP" 2>/dev/null)" == "$NEW_COMMIT" ]]; then
+    trap - ERR
+    msg_ok "Bereits aktuell"
+    msg_info "Dienste prüfen"
+    run "$MG_HOME/venv/bin/mailguard" heal || true
+    msg_ok "Dienste geprüft – Ergebnis: mailguard heal -v"
+    exit 0
+  fi
+  msg_warn "Quellcode ist aktuell, das installierte Programm aber nicht nachweislich – wird neu installiert"
 fi
 
 msg_info "Datenbank sichern"
@@ -111,12 +140,13 @@ else
 fi
 
 msg_info "Dienst stoppen"
+heal_pause
 run systemctl stop mailguard || true
 msg_ok "Dienst gestoppt"
 
 msg_info "Python-Abhängigkeiten aktualisieren"
 run "$MG_HOME/venv/bin/pip" install --upgrade pip
-run "$MG_HOME/venv/bin/pip" install --upgrade "$MG_HOME"
+run install_package
 NEW_VERSION=$("$MG_HOME/venv/bin/mailguard" version | awk '{print $2}')
 msg_ok "mailguard-ai $NEW_VERSION installiert"
 
@@ -130,12 +160,10 @@ if ! cmp -s "$MG_HOME/systemd/mailguard.service" /etc/systemd/system/mailguard.s
   msg_ok "systemd-Unit aktualisiert"
 fi
 if [[ -f /etc/systemd/system/mailguard-relay.service ]]; then
-  for unit in mailguard-relay.service mailguard-relay-apply.service mailguard-relay-apply.path; do
-    if ! cmp -s "$MG_HOME/systemd/$unit" "/etc/systemd/system/$unit"; then
-      install -m 644 "$MG_HOME/systemd/$unit" "/etc/systemd/system/$unit"
-      run systemctl daemon-reload
-    fi
-  done
+  if ! cmp -s "$MG_HOME/systemd/mailguard-relay.service" /etc/systemd/system/mailguard-relay.service; then
+    install -m 644 "$MG_HOME/systemd/mailguard-relay.service" /etc/systemd/system/mailguard-relay.service
+    run systemctl daemon-reload
+  fi
   run "$MG_HOME/venv/bin/mailguard" relay apply --quiet || msg_warn "Postfix-Konfiguration konnte nicht übernommen werden"
   run "$MG_HOME/venv/bin/mailguard" relay setup-dns || msg_warn "Eigener DNS-Resolver nicht eingerichtet – mailguard relay setup-dns"
   run systemctl restart mailguard-relay || msg_warn "mailguard-relay startet nicht – journalctl -u mailguard-relay"
@@ -146,6 +174,7 @@ if [[ -f "$MG_HOME/systemd/mailguard-web.service" ]]; then
 fi
 
 trap - ERR
+heal_resume
 if [[ $WAS_ACTIVE -eq 1 ]]; then
   msg_info "Dienst starten"
   if systemctl start mailguard >>"$LOG_FILE" 2>&1; then

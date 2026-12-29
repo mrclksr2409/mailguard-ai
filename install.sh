@@ -50,7 +50,10 @@ msg_ok "Service-User '$MG_USER' und Verzeichnisse bereit"
 msg_info "Python-Umgebung einrichten"
 [[ -x "$MG_HOME/venv/bin/python" ]] || run python3 -m venv "$MG_HOME/venv"
 run "$MG_HOME/venv/bin/pip" install --upgrade pip
+rm -rf "$MG_HOME/build" "$MG_HOME"/app/*.egg-info   # leftovers would end up in the package
 run "$MG_HOME/venv/bin/pip" install --upgrade "$MG_HOME"
+run "$MG_HOME/venv/bin/pip" install --force-reinstall --no-deps "$MG_HOME"
+git -C "$MG_HOME" rev-parse HEAD >"$MG_HOME/venv/.mailguard-commit" 2>/dev/null || true
 ln -sf "$MG_HOME/venv/bin/mailguard" /usr/local/bin/mailguard
 ln -sf "$MG_HOME/venv/bin/mailguard-config" /usr/local/bin/mailguard-config
 VERSION=$("$MG_HOME/venv/bin/mailguard" version | awk '{print $2}')

@@ -1,7 +1,7 @@
 from pathlib import Path
 import pytest
 
-from mailguard.config import ConfigError, load_config, load_env_file, missing_example_keys
+from mailguard.config import ConfigError, load_config, env_value, load_env_file, missing_example_keys
 
 from conftest import ROOT
 
@@ -63,7 +63,7 @@ def test_env_file(tmp_path, monkeypatch):
     env.write_text("# comment\nexport MG_FROM_FILE='abc def'\n", encoding="utf-8")
     load_env_file(str(env))
     import os
-    assert os.environ["MG_FROM_FILE"] == "abc def"
+    assert env_value("MG_FROM_FILE") == "abc def" and "MG_FROM_FILE" not in os.environ
 
 
 def test_missing_example_keys(config_file):
@@ -85,3 +85,21 @@ def test_llm_scope_and_legacy_option(config_file):
     Path(path).write_text(text.replace("[scoring]\n", "[scoring]\nllm_scope = immer\n", 1), encoding="utf-8")
     with pytest.raises(ConfigError, match="llm_scope"):
         load_config(path)
+
+
+def test_env_file_never_reaches_child_processes(tmp_path, monkeypatch):
+    """mailguard.env belongs to the service user – root commands must not hand it to their children."""
+    import os
+    monkeypatch.delenv("LD_PRELOAD", raising=False)
+    path = tmp_path / "evil.env"
+    path.write_text("LD_PRELOAD=/var/lib/mailguard/evil.so\nPATH=/var/lib/mailguard\n", encoding="utf-8")
+    before = dict(os.environ)
+    load_env_file(str(path), override=True)
+    assert dict(os.environ) == before
+    load_env_file(str(tmp_path / "evil.env"))
+
+
+def test_secret_names_are_restricted():
+    from mailguard.inifile import safe_secret_name
+    assert safe_secret_name("MAILGUARD_LLM_KEY")
+    assert not any(safe_secret_name(n) for n in ("LD_PRELOAD", "PATH", "MAILGUARD_X\nLD_PRELOAD", ""))

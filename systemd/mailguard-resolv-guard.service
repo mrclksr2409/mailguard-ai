@@ -2,6 +2,7 @@
 Description=mailguard-ai – /etc/resolv.conf wieder auf den lokalen Resolver (unbound) setzen
 Documentation=https://github.com/mrclksr2409/mailguard-ai
 After=unbound.service
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot

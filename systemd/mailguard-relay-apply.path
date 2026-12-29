@@ -1,5 +1,6 @@
 [Unit]
 Description=mailguard-ai – Änderungen an config.ini an Postfix übergeben
+# abgelöst durch mailguard-heal.path – bleibt nur, weil das Update-Skript älterer Versionen die Datei erwartet
 
 [Path]
 PathChanged=/etc/mailguard/config.ini

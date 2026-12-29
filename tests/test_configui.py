@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from mailguard.config import load_config
+from mailguard.config import env_value, load_config
 from mailguard.configui import ConfigUI, env_name_for, suggest_imap_host
 from mailguard.inifile import EnvEditor, IniEditor
 
@@ -70,7 +70,7 @@ def test_load_env_file_understands_quotes(tmp_path, monkeypatch):
     p = tmp_path / "e.env"
     p.write_text(ed.text(), encoding="utf-8")
     load_env_file(str(p))
-    assert os.environ["MG_Q"] == 'pa"ss\'w$rd'
+    assert env_value("MG_Q") == 'pa"ss\'w$rd'
 
 
 def test_helpers():

@@ -242,3 +242,45 @@ def test_own_spf_check(ctx, monkeypatch):
     res = spf_check.check(parse_message(raw), ctx)
     assert seen == {"i": "198.51.100.200", "s": "spoof@attacker.example", "h": "relay.attacker.example"}
     assert res.score == 3.0
+
+
+def _auth_ctx(ctx, **state):
+    ctx.state.clear()
+    ctx.state.update(state)
+    return ctx
+
+
+def test_allowlist_needs_authentication_of_the_from_domain(ctx):
+    """SPF/DKIM pass for the attacker's own domain must not unlock an allowlisted From address."""
+    from mailguard.checks.lists import authenticated
+    msg = parse_message(b"From: Chef <chef@partner.example>\r\n\r\nx")
+    evil_spf = {"result": "pass", "domain": "evil.example"}
+    evil_dkim = [{"result": "pass", "domain": "evil.example"}]
+    for dmarc_state in ({}, {"dmarc": {"result": "none"}}):         # {} = DMARC lookup failed
+        assert not authenticated(msg, _auth_ctx(ctx, spf=evil_spf, dkim=evil_dkim, **dmarc_state))
+        assert authenticated(msg, _auth_ctx(ctx, spf={"result": "pass", "domain": "mail.partner.example"},
+                                            **dmarc_state))
+        assert authenticated(msg, _auth_ctx(ctx, dkim=[{"result": "pass", "domain": "partner.example"}],
+                                            **dmarc_state))
+
+
+def test_arc_only_authenticates_with_trusted_sealer_that_saw_dmarc_pass(ctx):
+    from mailguard.checks.lists import authenticated
+    msg = parse_message(b"From: chef@partner.example\r\n\r\nx")
+    fail = {"result": "fail", "policy": "reject"}
+    good = {"result": "pass", "sealer": "google.com", "trusted": True, "dmarc_pass": True}
+    assert authenticated(msg, _auth_ctx(ctx, dmarc=fail, arc=good))
+    assert not authenticated(msg, _auth_ctx(ctx, dmarc=fail, arc={**good, "trusted": False}))
+    assert not authenticated(msg, _auth_ctx(ctx, dmarc=fail, arc={**good, "dmarc_pass": False}))
+
+
+def test_arc_state_reads_the_newest_sealer(ctx):
+    from mailguard.checks import arc
+    raw = (b"ARC-Seal: i=2; a=rsa-sha256; d=google.com; cv=pass; b=x\r\n"
+           b"ARC-Authentication-Results: i=2; mx.google.com; arc=pass (i=1); dmarc=fail (p=NONE)\r\n"
+           b"ARC-Seal: i=1; a=rsa-sha256; d=evil.example; cv=none; b=x\r\n"
+           b"ARC-Authentication-Results: i=1; evil.example; dmarc=pass\r\n"
+           b"From: chef@partner.example\r\n\r\nx")
+    _auth_ctx(ctx, authres={"arc": {"result": "pass"}})
+    arc.check(parse_message(raw), ctx)
+    assert ctx.state["arc"]["trusted"] and not ctx.state["arc"]["dmarc_pass"]

@@ -127,7 +127,8 @@ def step_base(cfg) -> Step:
         st.add(True, "Postfix ist installiert")
     else:
         st.add(False, "Postfix ist nicht installiert")
-        st.fix.append("Im Container einmalig ausführen (installiert Postfix, DNS-Resolver und Dienste):")
+        st.fix.append("Wird automatisch installiert, sobald das Relay eingeschaltet ist (dauert ein paar Minuten). "
+                      "Sofort bzw. von Hand im Container:")
         st.records.append("mailguard relay setup")
     if relay.hostname:
         st.add(True, f"Öffentlicher Name (hostname): {relay.hostname}")
@@ -135,7 +136,7 @@ def step_base(cfg) -> Step:
         st.add(False, "Kein öffentlicher Name (hostname) eingetragen")
         st.fix.append("Unter Relay → Einstellungen den Namen eintragen, unter dem der Server aus dem Internet "
                       "erreichbar ist, z. B. mailguard.meine-domain.de. Nicht die Domain selbst nehmen.")
-        st.links.append(("Relay-Einstellungen", "/relay#relay"))
+        st.links.append(("Relay-Einstellungen", "/relay/settings#relay"))
     active = [d for d in cfg.domains if d.enabled]
     if active:
         st.add(True, f"Domains: {', '.join(d.name for d in active)}")
@@ -148,7 +149,7 @@ def step_base(cfg) -> Step:
     else:
         st.add(False, "Relay ist ausgeschaltet")
         st.fix.append("Unter Relay → Einstellungen „Relay aktiv“ anhaken und speichern.")
-        st.links.append(("Relay-Einstellungen", "/relay#relay"))
+        st.links.append(("Relay-Einstellungen", "/relay/settings#relay"))
     if postfix_installed():
         for unit in ("postfix", "mailguard-relay"):
             state = systemctl_active(unit)
@@ -156,10 +157,52 @@ def step_base(cfg) -> Step:
                 st.add(True, f"Dienst {unit} läuft")
             elif relay.enabled:
                 st.add(False, f"Dienst {unit}: {state}")
-                st.fix.append("Dienst starten und Log ansehen:")
-                st.records += [f"systemctl restart {unit}", f"journalctl -u {unit} -n 50"]
+                st.fix.append("mailguard startet ausgefallene Dienste alle paar Minuten selbst neu. Sofort reparieren "
+                              "bzw. Log ansehen:")
+                st.records += ["mailguard heal", f"journalctl -u {unit} -n 50"]
             else:
                 st.add(None, f"Dienst {unit}: {state} (Relay ist aus)")
+    if relay.enabled and systemctl_active("mailguard-heal.timer") != "active":
+        st.add(None, "Selbstheilung ist nicht aktiv – ausgefallene Dienste werden nicht automatisch neu gestartet")
+        st.fix.append("Selbstheilung einschalten:")
+        st.records.append("mailguard heal")
+    return st
+
+
+def llm_status(cfg) -> tuple[bool | None, str]:
+    """Outcome of the last AI request and the daily limit, read-only from the database."""
+    import json
+    import sqlite3
+    from datetime import date
+    from urllib.parse import quote
+    con = sqlite3.connect(f"file:{quote(cfg.general.database)}?mode=ro", uri=True, timeout=5)
+    try:
+        row = con.execute("SELECT requests FROM llm_usage WHERE day=?", (date.today().isoformat(),)).fetchone()
+        last = con.execute("SELECT value FROM kv WHERE key='llm_last'").fetchone()
+    finally:
+        con.close()
+    used, limit = row[0] if row else 0, cfg.llm.daily_request_limit
+    if limit and used >= limit:
+        return False, f"Tageslimit der KI erreicht ({used} von {limit} Anfragen)"
+    error = json.loads(last[0]).get("error") if last else ""
+    if error and "KI-Anfragen erreicht" not in error:       # that one is judged by the counter above
+        return False, f"Letzte KI-Anfrage fehlgeschlagen: {error}"
+    if limit and used >= 0.8 * limit:
+        return None, f"Tageslimit der KI fast erreicht ({used} von {limit} Anfragen)"
+    return True, f"KI ({cfg.llm.provider}, {cfg.llm.model}): {used} Anfragen heute" + (f" von {limit}" if limit else "")
+
+
+def step_llm(cfg) -> Step:
+    st = Step("llm", "KI-Bewertung")
+    ok, text = llm_status(cfg)
+    st.add(ok, text)
+    if ok is not True:
+        if cfg.scoring.llm_required:
+            st.add(None, "„Keine Mail ohne KI-Urteil“ ist an: ohne KI werden Mails nicht zugestellt, sondern vom "
+                         "Absender später erneut versucht")
+        st.fix.append("Tageslimit (0 = unbegrenzt), Zugangsdaten und Modell unter Einstellungen → KI prüfen und dort "
+                      "die KI testen.")
+        st.links.append(("KI-Einstellungen", "/settings/llm"))
     return st
 
 
@@ -176,8 +219,8 @@ def step_network(cfg, my_ip: str | None) -> Step:
         st.add(True, f"Postfix nimmt im LAN auf {ip}:{relay.port} Verbindungen an")
     elif can_connect("127.0.0.1", relay.port):
         st.add(False, f"Postfix lauscht nur auf 127.0.0.1, nicht auf {ip} – von außen nicht erreichbar")
-        st.fix.append("Postfix neu starten (ein Reload reicht nach dem Einschalten nicht):")
-        st.records.append("systemctl restart postfix")
+        st.fix.append("mailguard startet Postfix dann selbst neu (alle paar Minuten). Sofort:")
+        st.records.append("mailguard heal")
     else:
         st.add(False, f"Postfix nimmt auf Port {relay.port} keine Verbindungen an")
         st.records += ["systemctl status postfix", "journalctl -u postfix -n 50"]
@@ -391,6 +434,8 @@ def run(cfg, run_delivery: bool = True) -> list[Step]:
     steps.append(_safe("name", "Öffentlicher Name im DNS", step_name, cfg, my_ip))
     steps.append(_safe("dnsbl", "DNS-Resolver und Blocklisten", step_dnsbl, cfg, my_ip))
     steps.append(_safe("tls", "TLS-Zertifikat", step_tls, cfg))
+    if cfg.llm.provider != "none":
+        steps.append(_safe("llm", "KI-Bewertung", step_llm, cfg))
     for dom in cfg.domains:
         steps.append(_safe(f"domain:{dom.name}", f"Domain {dom.name}", step_domain, cfg, dom, run_delivery))
     return steps

@@ -6,7 +6,7 @@ a forged mail from a trusted address would slip through.
 
 from __future__ import annotations
 
-from mailguard.checks import TAG_ALLOWLISTED, TAG_BLOCKLISTED, CheckContext, CheckResult
+from mailguard.checks import TAG_ALLOWLISTED, TAG_BLOCKLISTED, CheckContext, CheckResult, aligned
 
 NAME = "lists"
 
@@ -40,16 +40,22 @@ def lookup(msg, ctx: CheckContext) -> tuple[str, str, str] | None:
     return None
 
 
-def _authenticated(ctx: CheckContext) -> bool:
+def authenticated(msg, ctx: CheckContext) -> bool:
+    """Is the visible From address proven? SPF/DKIM only count for the domain in From –
+    anybody can pass both for a domain of their own."""
     dmarc = (ctx.state.get("dmarc") or {}).get("result")
     if dmarc == "pass":
         return True
     if dmarc == "fail":
+        # forwarded mail: believe a trusted forwarder that says DMARC was fine when it arrived there
         arc = ctx.state.get("arc") or {}
-        return False if arc.get("result") != "pass" else True
-    spf = (ctx.state.get("spf") or {}).get("result")
-    dkim = any(r["result"] == "pass" for r in ctx.state.get("dkim") or [])
-    return spf == "pass" or dkim
+        return arc.get("result") == "pass" and bool(arc.get("trusted")) and bool(arc.get("dmarc_pass"))
+    # no DMARC policy, or it could not be looked up
+    spf = ctx.state.get("spf") or {}
+    if spf.get("result") == "pass" and aligned(spf.get("domain", ""), msg.from_domain):
+        return True
+    return any(r["result"] == "pass" and aligned(r.get("domain", ""), msg.from_domain)
+               for r in ctx.state.get("dkim") or [])
 
 
 def check(msg, ctx: CheckContext) -> CheckResult:
@@ -60,7 +66,7 @@ def check(msg, ctx: CheckContext) -> CheckResult:
     kind, value, source = found
     if kind == "block":
         res.add(15.0, f"Absender {value} auf Blocklist ({source})", TAG_BLOCKLISTED)
-    elif _authenticated(ctx):
+    elif authenticated(msg, ctx):
         res.add(-10.0, f"Absender {value} auf Allowlist ({source})", TAG_ALLOWLISTED)
     else:
         res.info(f"Absender {value} auf Allowlist, aber Authentifizierung fehlgeschlagen – ignoriert")

@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 import time
+from dataclasses import dataclass, field
 from typing import Callable
 
 import dns.exception
@@ -93,8 +94,11 @@ def setup_local_resolver(run: Runner = _run, resolv_conf: str = RESOLV_CONF, pve
     if not shutil.which("unbound"):
         if not install:
             return [Finding(None, "unbound ist nicht installiert – resolv.conf bleibt unverändert")]
-        r = run(["apt-get", "install", "-y", "-q", "unbound"],
-                env=dict(os.environ, DEBIAN_FRONTEND="noninteractive"))
+        env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+        r = run(["apt-get", "install", "-y", "-q", "unbound"], env=env)
+        if r.returncode != 0:                # stale package lists are the usual reason
+            run(["apt-get", "update", "-q"], env=env)
+            r = run(["apt-get", "install", "-y", "-q", "unbound"], env=env)
         if r.returncode != 0:
             return [Finding(False, f"unbound konnte nicht installiert werden: {(r.stderr or r.stdout).strip()[-300:]}")]
     if install:
@@ -138,6 +142,81 @@ def setup_local_resolver(run: Runner = _run, resolv_conf: str = RESOLV_CONF, pve
     out += pin_dhcp(etc)
     # Postfix daemons read resolv.conf at start
     run(["systemctl", "try-restart", "postfix"])
+    return out
+
+
+def dns_answers(nameservers: list[str], timeout: float = 4.0) -> bool:
+    """Do these DNS servers resolve anything at all?"""
+    if not nameservers:
+        return False
+    r = dns.resolver.Resolver(configure=False)
+    r.nameservers = nameservers
+    r.lifetime = timeout
+    try:
+        return bool(list(r.resolve("org.", "NS")))
+    except (dns.exception.DNSException, OSError):
+        return False
+
+
+@dataclass
+class Healed:
+    findings: list[Finding] = field(default_factory=list)
+    changed: bool = False                    # resolv.conf points somewhere else now
+    repairs: list[str] = field(default_factory=list)
+    missing: bool = False                    # unbound is not installed
+
+
+def heal_resolver(run: Runner = _run, resolv_conf: str = RESOLV_CONF, pve_ignore: str = PVE_IGNORE,
+                  status: Callable[..., tuple[bool | None, str]] = spamhaus_status,
+                  answers: Callable[[list[str]], bool] = dns_answers, wait: float = 15.0) -> Healed:
+    """Keep name resolution alive: restart a dead unbound, put 127.0.0.1 back into resolv.conf, and
+    if unbound stays dead use the previous DNS servers until it works again. Without any DNS the
+    relay could neither check nor deliver a single mail."""
+    out = Healed()
+    if not shutil.which("unbound"):
+        out.missing = True
+        return out
+    local = ["127.0.0.1"]
+    before = system_nameservers(resolv_conf)
+
+    def alive() -> bool:
+        return bool(status(local)[0]) or answers(local)
+
+    ok, text = status(local)
+    if ok is None and not answers(local):
+        run(["systemctl", "reset-failed", "unbound"])
+        run(["systemctl", "restart", "unbound"])
+        deadline = time.monotonic() + wait
+        while not (up := alive()) and time.monotonic() < deadline:
+            time.sleep(1)
+        if up:
+            out.repairs.append("DNS-Resolver unbound antwortete nicht und wurde neu gestartet")
+            ok, text = status(local)
+        else:
+            old = [ns for ns in system_nameservers(resolv_conf + ".mailguard-bak") if not ns.startswith("127.")]
+            if before != local:
+                out.findings.append(Finding(False, "Der lokale DNS-Resolver (unbound) antwortet nicht – DNS läuft "
+                                                   f"übergangsweise über {', '.join(before) or '?'}, "
+                                                   "Spamhaus-Blocklisten können wirkungslos sein"))
+            elif not os.path.islink(resolv_conf) and answers(old):
+                shutil.copyfile(resolv_conf + ".mailguard-bak", resolv_conf)
+                out.changed = True
+                out.repairs.append(f"unbound antwortet nicht – DNS übergangsweise auf {', '.join(old)} umgestellt")
+                out.findings.append(Finding(False, "Der lokale DNS-Resolver (unbound) startet nicht – Details: "
+                                                   "journalctl -u unbound -n 50"))
+            else:
+                out.findings.append(Finding(False, "Keine Namensauflösung möglich (Internetverbindung prüfen)"))
+            return out
+    if ok and before != local:
+        out.findings += setup_local_resolver(run, resolv_conf, pve_ignore, status, wait=0, install=False)
+        if system_nameservers(resolv_conf) == local:
+            out.changed = True
+            out.repairs.append(f"/etc/resolv.conf stand auf {', '.join(before) or 'keinem Server'} – wieder auf den "
+                               "lokalen DNS-Resolver gesetzt")
+    elif ok:
+        out.findings.append(Finding(True, "Lokaler DNS-Resolver aktiv, Spamhaus-Abfragen funktionieren"))
+    else:
+        out.findings.append(Finding(ok, text))
     return out
 
 

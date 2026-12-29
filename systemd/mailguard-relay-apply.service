@@ -1,8 +1,9 @@
 [Unit]
 Description=mailguard-ai – Postfix-Konfiguration aus config.ini übernehmen
 Documentation=https://github.com/mrclksr2409/mailguard-ai
+# abgelöst durch mailguard-heal.service – bleibt nur, weil das Update-Skript älterer Versionen die Datei erwartet
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
-EnvironmentFile=-/etc/mailguard/mailguard.env
 ExecStart=/opt/mailguard/venv/bin/mailguard relay apply --quiet

@@ -23,11 +23,24 @@ MAP_SUBDIR = "mailguard"
 SNAKEOIL = ("/etc/ssl/certs/ssl-cert-snakeoil.pem", "/etc/ssl/private/ssl-cert-snakeoil.key")
 
 
+# The target server refuses *us* (blocklist, HELO, reverse DNS), not the mail or the recipient.
+# Postfix would treat its 5xx as final: mails bounce and valid recipients are rejected with 550.
+# As a temporary error the sender keeps the mail and tries again until the cause is fixed.
+_SERVER_REFUSED = (
+    r"blocked using|block ?list|black ?list|dnsbl|spamhaus|spamcop|barracudacentral|"
+    r"client host (\[[^]]*\] )?(rejected|blocked)|helo command rejected|reverse (dns|hostname)|"
+    r"(poor|bad|low) reputation"
+)
+DELIVERY_STATUS_FILTER = rf"/^5(\.[0-9]+\.[0-9]+ .*(said|refused to talk to me): .*({_SERVER_REFUSED}).*)$/ 4$1" + "\n"
+
+
 @dataclass
 class Plan:
     maps: dict[str, str] = field(default_factory=dict)          # file name -> content
     secret_maps: set[str] = field(default_factory=set)          # written with mode 600
+    plain_maps: set[str] = field(default_factory=set)           # regexp tables, no postmap needed
     main: dict[str, str] = field(default_factory=dict)          # main.cf parameter -> value
+    map_lines: dict[str, int] = field(default_factory=dict)     # file name -> expected number of lines
     master: dict[str, str] = field(default_factory=dict)        # "service/type" -> master.cf line
     master_remove: list[str] = field(default_factory=list)      # "service/type"
     notes: list[str] = field(default_factory=list)
@@ -46,7 +59,7 @@ def _exists(path: Path) -> bool:
 
 def tls_files(relay) -> tuple[str, str]:
     """Certificate for Postfix. Raises PermissionError when not run as root and the folder is root-only."""
-    if relay.tls_cert_file:
+    if relay.tls_cert_file and _exists(Path(relay.tls_cert_file)) and _exists(Path(relay.tls_key_file)):
         return relay.tls_cert_file, relay.tls_key_file
     le = Path("/etc/letsencrypt/live") / relay.hostname
     if relay.hostname and _exists(le / "fullchain.pem"):
@@ -96,7 +109,10 @@ def render(cfg, postfix_dir: str = POSTFIX_DIR, tls: tuple[str, str] | None = No
                         ("relay_recipients", recipients), ("recipient_access", access),
                         ("tls_policy", tls_policy), ("sasl_passwd", sasl)):
         plan.maps[name] = header + "".join(line + "\n" for line in lines)
+        plan.map_lines[name] = len(lines) + 1
     plan.secret_maps.add("sasl_passwd")
+    plan.maps["delivery_status"] = header + DELIVERY_STATUS_FILTER
+    plan.plain_maps.add("delivery_status")
 
     def m(name: str) -> str:
         return f"hash:{maps_dir}/{name}"
@@ -122,6 +138,10 @@ def render(cfg, postfix_dir: str = POSTFIX_DIR, tls: tuple[str, str] | None = No
         "smtpd_helo_required": "yes",
         "disable_vrfy_command": "yes",
         "unverified_recipient_reject_code": "550",
+        # a mailbox created at the provider a minute ago must not stay "unknown" for hours
+        "address_verify_negative_expire_time": "1h",
+        "address_verify_negative_refresh_time": "5m",
+        "smtp_delivery_status_filter": f"regexp:{maps_dir}/delivery_status",
         "message_size_limit": str(relay.max_message_size_mb * 1024 * 1024),
         "mailbox_size_limit": "0",
         "smtpd_client_connection_rate_limit": "30",
@@ -154,6 +174,8 @@ def render(cfg, postfix_dir: str = POSTFIX_DIR, tls: tuple[str, str] | None = No
     else:
         main.update({"smtpd_tls_cert_file": "", "smtpd_tls_key_file": "", "smtpd_tls_security_level": "none"})
         plan.notes.append("Kein TLS-Zertifikat gefunden – eingehende Verbindungen laufen unverschlüsselt")
+    if relay.tls_cert_file and cert != relay.tls_cert_file:
+        plan.notes.append(f"Zertifikat {relay.tls_cert_file} oder der Schlüssel fehlt – Ersatz: {cert or 'keiner'}")
     plan.main = main
 
     port = str(relay.port)
@@ -175,7 +197,20 @@ def render(cfg, postfix_dir: str = POSTFIX_DIR, tls: tuple[str, str] | None = No
         "-o smtpd_client_restrictions= -o smtpd_helo_restrictions= -o smtpd_sender_restrictions= "
         "-o smtpd_relay_restrictions=permit_mynetworks,reject "
         "-o smtpd_recipient_restrictions=permit_mynetworks,reject")
+    _reject_control_chars(plan)
     return plan
+
+
+def _reject_control_chars(plan: Plan) -> None:
+    """config.ini is writable by the service user, this runs as root: a line break smuggled into a
+    value (INI continuation lines) must not become an extra Postfix setting or map entry."""
+    expected = {name: content.count("\n") for name, content in plan.maps.items()}
+    for name, n in plan.map_lines.items():
+        if expected[name] != n:
+            raise ValueError(f"Unerlaubter Zeilenumbruch in der Konfiguration (Tabelle {name})")
+    for key, value in plan.main.items():
+        if any(ord(c) < 32 for c in value):
+            raise ValueError(f"Unerlaubtes Steuerzeichen in der Konfiguration ({key})")
 
 
 Runner = Callable[..., subprocess.CompletedProcess]
@@ -204,6 +239,11 @@ def apply(cfg, postfix_dir: str = POSTFIX_DIR, run: Runner = _run, reload: bool 
     plan = render(cfg, postfix_dir)
     maps_dir = Path(postfix_dir) / MAP_SUBDIR
     maps_dir.mkdir(mode=0o755, exist_ok=True)
+    # Written before anything changes and removed once Postfix took it over. If a run dies in
+    # between, the next one knows that Postfix still works with the old settings.
+    pending = maps_dir / ".pending"
+    interrupted = pending.exists()
+    pending.touch()
     for name, content in plan.maps.items():
         path = maps_dir / name
         mode = 0o600 if name in plan.secret_maps else 0o644
@@ -216,6 +256,8 @@ def apply(cfg, postfix_dir: str = POSTFIX_DIR, run: Runner = _run, reload: bool 
             os.chmod(tmp, mode)
             os.replace(tmp, path)
             changes.append(f"Tabelle {name} aktualisiert")
+        if name in plan.plain_maps:
+            continue
         if old != content or not (maps_dir / f"{name}.db").exists():
             r = run(["postmap", f"hash:{path}"])
             if r.returncode != 0:
@@ -255,11 +297,14 @@ def apply(cfg, postfix_dir: str = POSTFIX_DIR, run: Runner = _run, reload: bool 
 
     for note in plan.notes:
         log.warning(note)
+    if interrupted and not changes:
+        changes.append("Änderungen eines abgebrochenen Laufs übernommen")
     if changes and reload:
         r = run(["postfix", "-c", postfix_dir, "check"])
         if r.returncode != 0:
             raise RuntimeError(f"postfix check: {(r.stderr or r.stdout).strip()}")
-        restart_postfix(run, full=needs_restart)
+        restart_postfix(run, full=needs_restart or interrupted)
+    pending.unlink(missing_ok=True)
     return changes
 
 

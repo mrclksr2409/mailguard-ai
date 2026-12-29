@@ -252,12 +252,8 @@ class MailboxWorker(threading.Thread):
         msg = parse_message(raw)
 
         # user moved a mail we filtered back into a watched folder -> correction, never re-filter it
-        previous = self.s.db.last_verdict_for_message_id(self.mb.name, msg.message_id)
-        if previous is None and self.s.learner is not None and msg.message_id:
-            # filed into a spam folder by the relay (delivery = imap)
-            item = self.s.learner.item(self.mb.name, msg.message_id)
-            if item is not None and item.state == "open" and item.folder and folder != item.folder:
-                previous = item.verdict
+        fingerprint = msg.fingerprint()
+        previous = self._moved_back(folder, msg, fingerprint)
         if previous in (SPAM, PHISHING, SUSPECT):
             note = "Vom Nutzer zurückgeholt"
             learner = self.s.learner if self.mb.learn else None
@@ -273,6 +269,7 @@ class MailboxWorker(threading.Thread):
                 message_id=msg.message_id, from_addr=msg.from_addr, from_domain=msg.from_domain,
                 subject=msg.subject, score=0, verdict=HAM, llm_used=False, llm_class=None,
                 llm_conf=None, reasons=[note], action="learn:ham", dry_run=self.mb.dry_run,
+                fingerprint=fingerprint,
             )
             if self.mb.set_flags and not self.mb.dry_run:
                 try:
@@ -306,7 +303,7 @@ class MailboxWorker(threading.Thread):
             subject=msg.subject, score=verdict.score, verdict=verdict.category,
             llm_used=verdict.llm_used, llm_class=verdict.llm.classification if verdict.llm else None,
             llm_conf=verdict.llm.confidence if verdict.llm else None, reasons=reasons,
-            action=action, dry_run=self.mb.dry_run,
+            action=action, dry_run=self.mb.dry_run, fingerprint=fingerprint,
         )
         self.log.info(
             "UID %d %s: %s (Score %g, Stufe 1: %g%s) von %s → %s",
@@ -320,6 +317,30 @@ class MailboxWorker(threading.Thread):
         if self.s.notifier is not None:
             self.s.notifier.send(mailbox=self.mb.name, verdict=verdict, from_addr=msg.from_addr,
                                  subject=msg.subject, dry_run=self.mb.dry_run)
+
+    def _moved_back(self, folder: str, msg, fingerprint: str) -> str | None:
+        """Verdict of the very mail we (or the relay) filed away, if the user brought it back.
+
+        The Message-ID is chosen by the sender: a second mail with the ID of an already filtered
+        one must not count as rescued. So it has to be the same copy (Received headers), and for
+        mails filtered before fingerprints were stored at least the same content.
+        """
+        if not msg.message_id:
+            return None
+        item = self.s.learner.item(self.mb.name, msg.message_id) if self.s.learner is not None else None
+        for verdict, stored in self.s.db.moved_messages(self.mb.name, msg.message_id):
+            if stored and stored == fingerprint:
+                return verdict
+            if not stored and item is not None:
+                from mailguard.learning import tokenize
+                if set(item.tokens) == set(self.s.learner.hash_tokens(tokenize(msg))):
+                    return verdict
+        if item is not None and item.state == "open" and item.folder and folder != item.folder:
+            # filed into a spam folder by the relay (delivery = imap): it carries our signed verdict
+            signed = self._relay_verdict(msg)
+            if signed is not None and signed[0] == item.verdict:
+                return item.verdict
+        return None
 
     def _relay_verdict(self, msg):
         """Mail that came in through our own relay carries a signed verdict - no second evaluation."""

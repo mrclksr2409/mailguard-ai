@@ -137,6 +137,14 @@ class IniEditor:
                 return
 
 
+_SECRET_NAME_RE = re.compile(r"MAILGUARD_[A-Z0-9_]+")
+
+
+def safe_secret_name(name: str) -> bool:
+    """Names mailguard writes to mailguard.env itself – never PATH, LD_PRELOAD & co."""
+    return bool(_SECRET_NAME_RE.fullmatch(name))
+
+
 class EnvEditor:
     """KEY=VALUE file (systemd EnvironmentFile compatible)."""
 

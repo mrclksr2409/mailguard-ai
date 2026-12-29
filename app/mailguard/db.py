@@ -135,6 +135,10 @@ MIGRATIONS: list[str] = [
     );
     CREATE INDEX idx_quarantine_state ON quarantine(state, created_at);
     """,
+    # 4: recognise a mail the user moved back (a Message-ID alone can be reused by the sender)
+    """
+    ALTER TABLE messages ADD COLUMN fingerprint TEXT;
+    """,
 ]
 
 
@@ -239,15 +243,15 @@ class Database:
                        message_id: str | None, from_addr: str | None, from_domain: str | None,
                        subject: str | None, score: float, verdict: str, llm_used: bool,
                        llm_class: str | None, llm_conf: float | None, reasons: list[str],
-                       action: str | None, dry_run: bool) -> None:
+                       action: str | None, dry_run: bool, fingerprint: str | None = None) -> None:
         with self._lock, self.conn:
             self.conn.execute(
                 "INSERT OR REPLACE INTO messages (mailbox, folder, uidvalidity, uid, message_id, "
                 "from_addr, from_domain, subject, score, verdict, llm_used, llm_class, llm_conf, "
-                "reasons, action, dry_run, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "reasons, action, dry_run, created_at, fingerprint) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (mailbox, folder, uidvalidity, uid, message_id, from_addr, from_domain,
                  (subject or "")[:200], round(score, 2), verdict, int(llm_used), llm_class,
-                 llm_conf, json.dumps(reasons, ensure_ascii=False), action, int(dry_run), _now()),
+                 llm_conf, json.dumps(reasons, ensure_ascii=False), action, int(dry_run), _now(), fingerprint),
             )
 
     def record_relay(self, *, domain: str, queue_id: str | None, message_id: str | None,
@@ -345,15 +349,17 @@ class Database:
 
     def last_verdict_for_message_id(self, mailbox: str, message_id: str) -> str | None:
         """Most recent non-dry-run verdict of a message, matched by Message-ID."""
+        found = self.moved_messages(mailbox, message_id)
+        return found[0][0] if found else None
+
+    def moved_messages(self, mailbox: str, message_id: str) -> list[tuple[str, str | None]]:
+        """(verdict, fingerprint) of all mails with this Message-ID that were moved away, newest first."""
         if not message_id:
-            return None
+            return []
         with self._lock:
-            row = self.conn.execute(
-                "SELECT verdict FROM messages WHERE mailbox=? AND message_id=? AND dry_run=0 "
-                "AND action LIKE '%move:%' ORDER BY id DESC LIMIT 1",
-                (mailbox, message_id),
-            ).fetchone()
-            return row[0] if row else None
+            return [(r[0], r[1]) for r in self.conn.execute(
+                "SELECT verdict, fingerprint FROM messages WHERE mailbox=? AND message_id=? AND dry_run=0 "
+                "AND action LIKE '%move:%' ORDER BY id DESC LIMIT 20", (mailbox, message_id))]
 
     def cleanup(self, retention_days: int) -> int:
         cutoff = (datetime.now(timezone.utc) - timedelta(days=retention_days)).strftime("%Y-%m-%dT%H:%M:%SZ")

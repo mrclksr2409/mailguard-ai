@@ -8,6 +8,7 @@ provided via ``/etc/mailguard/mailguard.env`` (loaded by systemd and by the CLI)
 from __future__ import annotations
 
 import configparser
+import contextlib
 import os
 import re
 from dataclasses import dataclass, field
@@ -307,13 +308,20 @@ class Config:
         raise KeyError(name)
 
 
+# Values from mailguard.env. Deliberately not written to os.environ: the file belongs to the
+# unprivileged service user, and root commands start child processes (apt, systemctl, postfix)
+# that must never inherit names like LD_PRELOAD or PATH from it.
+_file_env: dict[str, str] = {}
+
+
 def load_env_file(path: str = DEFAULT_ENV_PATH, override: bool = False) -> None:
-    """Load KEY=VALUE lines into os.environ (override=False keeps existing vars)."""
+    """Load KEY=VALUE lines for ${NAME} references (override=False: the process environment wins)."""
     p = Path(path)
     try:
         lines = p.read_text(encoding="utf-8").splitlines()
     except (FileNotFoundError, PermissionError):
         return
+    _file_env.clear()
     for line in lines:
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
@@ -323,10 +331,25 @@ def load_env_file(path: str = DEFAULT_ENV_PATH, override: bool = False) -> None:
         if key.startswith("export "):
             key = key[len("export "):].strip()
         from mailguard.inifile import EnvEditor
-        if override:
-            os.environ[key] = EnvEditor.unquote(value)
-        else:
-            os.environ.setdefault(key, EnvEditor.unquote(value))
+        if override or key not in os.environ:
+            _file_env[key] = EnvEditor.unquote(value)
+
+
+def env_value(name: str) -> str | None:
+    """What ${NAME} in config.ini resolves to."""
+    return _file_env.get(name, os.environ.get(name))
+
+
+@contextlib.contextmanager
+def temporary_env(values: dict[str, str]):
+    """Resolve references as if ``values`` were the saved mailguard.env (to validate before saving)."""
+    saved = dict(_file_env)
+    _file_env.update(values)
+    try:
+        yield
+    finally:
+        _file_env.clear()
+        _file_env.update(saved)
 
 
 class _Reader:
@@ -350,10 +373,11 @@ class _Reader:
 
         def repl(m: re.Match) -> str:
             name = m.group(1)
-            if name not in os.environ:
+            found = env_value(name)
+            if found is None:
                 missing.append(name)
                 return ""
-            return os.environ[name]
+            return found
 
         value = _ENV_RE.sub(repl, value)
         if missing:

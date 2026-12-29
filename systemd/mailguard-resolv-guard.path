@@ -1,5 +1,6 @@
 [Unit]
 Description=mailguard-ai – lokalen DNS-Resolver in /etc/resolv.conf festhalten
+StartLimitIntervalSec=0
 
 [Path]
 PathChanged=/etc/resolv.conf

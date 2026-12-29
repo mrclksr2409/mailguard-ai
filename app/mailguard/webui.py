@@ -31,7 +31,7 @@ from mailguard.config import (
 )
 from mailguard.configui import CHECK_LABELS, LLM_SCOPE_LABELS, PROVIDER_LABELS, env_name_for, validate_state
 from mailguard.engine import VERDICT_LABELS
-from mailguard.inifile import EnvEditor, IniEditor, atomic_write
+from mailguard.inifile import EnvEditor, IniEditor, atomic_write, safe_secret_name
 from mailguard.webicons import icon
 
 log = logging.getLogger(__name__)
@@ -675,6 +675,7 @@ class WebApp:
                 validate_state(ini, self.env(), check_secrets=False)
             except ConfigError as exc:
                 body += alert("err", "<br>".join(e(p) for p in exc.problems), "Die Konfiguration ist fehlerhaft")
+        body += self._health_html(sess)
         active = _systemctl_active("mailguard")
         provider = PROVIDER_LABELS.get(ini.get("llm", "provider", "none"), "?")
         req, tok = db.llm_usage_today()
@@ -1148,7 +1149,8 @@ class WebApp:
                 if kind == "secret":
                     if form.get(key):
                         ref = ini.get(section, key, "")
-                        var = ref[2:-1] if ref.startswith("${") and ref.endswith("}") else extra
+                        name = ref[2:-1] if ref.startswith("${") and ref.endswith("}") else ""
+                        var = name if safe_secret_name(name) else extra
                         env.set(var, form[key])
                         ini.set(section, key, f"${{{var}}}")
                     continue
@@ -1254,6 +1256,42 @@ class WebApp:
         return (f"<div class='small'>{icon('mail-forward', 'me-1')}Falsch bewertet? Weiterleiten (am besten als Anhang) "
                 f"an {items} – nicht an die Adresse unter der eigenen Domain, die kennt dein Mailanbieter nicht.</div>")
 
+    def _health_html(self, sess: dict, full: bool = False) -> str:
+        """Result of the self-healing (mailguard heal): problems, and with ``full`` also what was repaired."""
+        from mailguard import heal
+        status = heal.load_status(self.db())
+        if not status:
+            return alert("info", "Die Selbstheilung ist noch nicht gelaufen. Kommt hier nach ein paar Minuten nichts: "
+                         "im Container <code>mailguard heal</code> ausführen.") if full else ""
+
+        def stamp(ts) -> str:
+            return time.strftime("%d.%m. %H:%M", time.localtime(float(ts)))
+
+        problems = list(status.get("problems", {}).values())
+        body = ""
+        if time.time() - float(status.get("ts", 0)) > 1800:
+            body += alert("warn", f"Letzte Prüfung: {stamp(status['ts'])}. Im Container nachsehen: "
+                          "<code>systemctl status mailguard-heal.timer</code>", "Die Selbstheilung läuft nicht")
+        if problems:
+            body += alert("err", "<ul class='mb-0'>" + "".join(
+                f"<li>{e(p['text'])} <span class='text-secondary'>(seit {stamp(p['since'])})</span></li>"
+                for p in problems) + "</ul>", "mailguard braucht deine Hilfe" if full else
+                "<a href='/relay/setup' class='alert-link'>Es gibt ein Problem</a>")
+        if not full:
+            return body
+        events = "".join(
+            f"<div class='list-group-item'><div class='row'><div class='col-auto text-secondary'>{stamp(ev['ts'])}</div>"
+            f"<div class='col'>{e(ev['text'])}</div></div></div>" for ev in status.get("events", [])[:8])
+        ok_list = "".join(f"<li>{icon('check', 'text-green')} {e(t)}</li>" for t in status.get("ok", []))
+        inner = f"<div class='card-body'><ul class='list-unstyled mb-0'>{ok_list}</ul></div>" if ok_list else ""
+        if events:
+            inner += ("<div class='card-body'><div class='subheader mb-2'>Zuletzt repariert</div>"
+                      f"<div class='list-group list-group-flush'>{events}</div></div>")
+        return body + card(inner, "Selbstheilung", post_button(
+            "/relay/heal", self.csrf(sess), "Jetzt prüfen und reparieren", "refresh", "btn btn-sm"),
+            footer=f"<span class='text-secondary small'>Letzte Prüfung {stamp(status['ts'])} – läuft alle 3 Minuten und "
+                   "nach jeder Änderung</span>", cls="mb-3", body_cls="")
+
     def page_relay_setup(self, sess: dict, method: str, form: dict) -> Response:
         """Guided setup check: every step with findings and what to do about it."""
         from mailguard.relay import setupcheck
@@ -1328,6 +1366,14 @@ class WebApp:
             out = flush_queue()
             self.flash(sess, "ok", "Warteschlange wird zugestellt" + (f": {e(out)}" if out else ""))
             return redirect("/relay")
+        if method == "POST" and parts and parts[0] == "heal":
+            from mailguard.heal import REQUEST_FILE
+            try:
+                Path(REQUEST_FILE).write_text(str(time.time()), encoding="ascii")
+                self.flash(sess, "ok", "Prüfung angestoßen – das Ergebnis steht in etwa einer Minute hier")
+            except OSError as exc:
+                self.flash(sess, "err", f"Prüfung konnte nicht angestoßen werden: {e(exc)}")
+            return redirect("/relay")
         if parts:
             return self.not_found(sess, "Seite nicht gefunden.")
         ini = self.ini()
@@ -1337,13 +1383,16 @@ class WebApp:
             body += alert("err", "Die Konfiguration ist fehlerhaft – siehe <a href='/'>Übersicht</a>.")
         if not _bool(ini.get("relay", "enabled", ""), False):
             body += alert("warn", "<ol class='mb-0'>"
-                          "<li>Im Container einmalig <code>mailguard relay setup</code> (installiert Postfix)</li>"
                           "<li>Unter <a href='/relay/settings'>Relay-Einstellungen</a> den öffentlichen Namen (hostname) "
                           "eintragen und unten eine Domain anlegen – am besten mit Dry-Run</li>"
-                          "<li>Relay aktivieren und speichern</li>"
+                          "<li>Relay aktivieren und speichern – Postfix, DNS-Resolver und Dienste richtet mailguard dann "
+                          "selbst ein (beim ersten Mal ein paar Minuten)</li>"
                           "<li>Port 25 im Router auf den Container weiterleiten, MX-Record der Domain auf den hostname "
                           "setzen, dann <a href='/relay/setup'>Einrichtung prüfen</a></li></ol>",
                           "Der Relay-Modus ist aus. So geht's los:")
+
+        else:
+            body += self._health_html(sess, full=True)
 
         states = {u: _systemctl_active(u) for u in ("postfix", "mailguard-relay")}
         from mailguard.relay.postfix import queue_summary
@@ -1413,7 +1462,7 @@ class WebApp:
                      + card(_render_fields(spec, values, secret_set, groups=SETTINGS_GROUPS.get(section)), e(title),
                             footer=f"<button class='btn btn-primary'>{icon('device-floppy')}Speichern</button>",
                             cls="mb-3") + "</form>")
-        body += alert("info", "Änderungen werden automatisch an Postfix übergeben (Dienst mailguard-relay-apply). "
+        body += alert("info", "Änderungen werden automatisch an Postfix übergeben (Dienst mailguard-heal). "
                       "Zertifikat von Let's Encrypt: <code>mailguard relay cert</code> (Port 80 muss dafür von außen "
                       "erreichbar sein).")
         return Response(200, self.layout(sess, "Relay-Einstellungen", body))
@@ -1488,8 +1537,9 @@ class WebApp:
             if problems:
                 self.flash(sess, "err", "Nicht gespeichert:<br>" + "<br>".join(e(p) for p in problems))
                 return Response(200, self._domain_form(sess, name, is_new, form))
-            self.flash(sess, "ok", f"Domain {e(name)} gespeichert – Postfix und Relay-Filter übernehmen die "
-                                   "Änderung automatisch")
+            self.flash(sess, "ok", f"Domain {e(name)} gespeichert – mailguard richtet alles ein und prüft "
+                                   "DNS und Zustellung. Das Ergebnis steht in etwa einer Minute unter "
+                                   "<a href='/relay'>Relay</a>.")
             return redirect(f"/relay/domain/{quote(name)}")
         return Response(200, self._domain_form(sess, name, is_new))
 

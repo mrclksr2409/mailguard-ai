@@ -21,8 +21,8 @@ def check(msg, ctx: CheckContext) -> CheckResult:
     if score == 0:
         return res
     if score < 0:
-        from mailguard.checks.lists import _authenticated
-        if not _authenticated(ctx):
+        from mailguard.checks.lists import authenticated
+        if not authenticated(msg, ctx):
             res.info("Gute Absender-Reputation ignoriert – Authentifizierung fehlgeschlagen")
             return res
         res.add(score, f"Absender-Reputation gut ({ham}× als erwünscht korrigiert)")

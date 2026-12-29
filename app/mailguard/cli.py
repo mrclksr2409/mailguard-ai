@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 
 from mailguard import __version__
-from mailguard.config import DEFAULT_CONFIG_PATH, DEFAULT_ENV_PATH, Config, ConfigError, load_config, \
+from mailguard.config import DEFAULT_CONFIG_PATH, DEFAULT_ENV_PATH, Config, ConfigError, GeneralConfig, load_config, \
     load_env_file, missing_example_keys
 from mailguard.engine import VERDICT_LABELS
 from mailguard.logsetup import setup_logging
@@ -720,6 +720,7 @@ def cmd_web_setup(args) -> int:
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     subprocess.call(["systemctl", "restart", "mailguard-web"])
     ok("Dienst mailguard-web eingerichtet und gestartet")
+    _install_heal_units()
     from mailguard.inifile import IniEditor
     if not IniEditor.load(args.config).get("web", "password_hash", "") and not args.no_password:
         if sys.stdin.isatty():
@@ -751,19 +752,21 @@ def cmd_relay(args) -> int:
     action = args.action
     if action == "run":
         return _relay_run(args)
-    if action in ("apply", "setup", "setup-dns", "cert") and os.geteuid() != 0:
-        print(f"mailguard relay {action} muss als root ausgeführt werden", file=sys.stderr)
-        return 1
-    if action == "setup":
-        return _relay_setup(args)
-    if action == "setup-dns":
-        return _relay_setup_dns(guard=getattr(args, "guard", False))
-    if action == "cert":
-        return _relay_cert(args)
+    if action in ("apply", "setup", "setup-dns", "cert"):
+        if os.geteuid() != 0:
+            print(f"mailguard relay {action} muss als root ausgeführt werden", file=sys.stderr)
+            return 1
+        from mailguard.heal import root_lock
+        with root_lock():
+            if action == "setup":
+                return _relay_setup(args)
+            if action == "setup-dns":
+                return _relay_setup_dns(guard=getattr(args, "guard", False))
+            if action == "cert":
+                return _relay_cert(args)
+            return _relay_apply(_load(args, check_secrets=False), quiet=args.quiet)
     # missing secrets of unrelated mailboxes must not stop the relay configuration
     cfg = _load(args, check_secrets=False)
-    if action == "apply":
-        return _relay_apply(cfg, quiet=args.quiet)
     if action == "status":
         return _relay_status(cfg)
     if action == "check-dns":
@@ -910,12 +913,90 @@ def _relay_status(cfg) -> int:
     return 0
 
 
+def cmd_heal(args) -> int:
+    """Check and repair services, Postfix and DNS (root, called by mailguard-heal.timer/.path)."""
+    if os.geteuid() != 0:
+        print("mailguard heal muss als root ausgeführt werden", file=sys.stderr)
+        return 1
+    from dataclasses import asdict
+
+    from mailguard import heal
+
+    def mtimes() -> list[float]:
+        return [os.stat(p).st_mtime if os.path.exists(p) else 0 for p in (args.config, args.env_file)]
+
+    logging.basicConfig(level=logging.WARNING, format="%(message)s")
+    system = heal.System(home=MAILGUARD_HOME)
+    args.verbose = args.verbose or sys.stdin.isatty()
+    for _ in range(3):
+        before = mtimes()
+        with heal.root_lock():
+            load_env_file(args.env_file, override=True)
+            problems: list[str] = []
+            try:
+                cfg = load_config(args.config, check_secrets=False)
+            except ConfigError as exc:       # the dashboard must stay up so it can be corrected
+                cfg, problems = None, exc.problems
+            healer = heal.Healer(cfg, system)
+            report = healer.run()
+            if problems:
+                report.bad("config", "config.ini ist fehlerhaft: " + "; ".join(problems))
+            data = asdict(report)
+            asked = heal.request_time()
+            data["requested"] = asked > healer.memory.get("request", 0) or args.deep
+            healer.memory["request"] = asked
+            system.save_state(healer.memory)
+        # database, notifications and network checks: as the service user, never as root
+        try:
+            subprocess.run([sys.argv[0], "--config", args.config, "--env-file", args.env_file, "health-record"],
+                           input=json.dumps(data), text=True, timeout=300,
+                           stderr=subprocess.DEVNULL if not args.verbose else None)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            warn(f"Status konnte nicht gespeichert werden: {exc}")
+        for text in report.repairs:
+            ok(f"Repariert: {text}")
+        for item in report.items:
+            if not item.ok:
+                fail(item.text)
+            elif args.verbose:
+                ok(item.text)
+        if mtimes() == before:               # saved again meanwhile? then once more with the new state
+            break
+    if args.verbose and not report.problems:
+        ok("Alle Dienste laufen")
+    return 1 if report.problems and args.verbose else 0
+
+
+def cmd_health_record(args) -> int:
+    """Second half of ``mailguard heal``: runs as the service user, reads the result from stdin."""
+    from mailguard import heal
+    from mailguard.db import open_database
+    from mailguard.notify import Notifier
+    report = json.load(sys.stdin)
+    load_env_file(args.env_file, override=True)
+    try:
+        cfg = load_config(args.config, check_secrets=False)
+    except ConfigError:
+        cfg = None
+    db = open_database(cfg.general.database if cfg else GeneralConfig().database)
+    notifier = Notifier(cfg.notify) if cfg and cfg.notify.enabled else None
+    heal.record(db, cfg, report, notifier)
+    return 0
+
+
+def _install_heal_units() -> None:
+    """Self-healing runs on every installation; called by web-setup, i.e. on each install and update."""
+    from mailguard import heal
+    healer = heal.Healer(None, heal.System(home=MAILGUARD_HOME))
+    healer.step_units()
+    subprocess.call(["systemctl", "start", "--no-block", "mailguard-heal.service"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ok("Selbstheilung aktiv (prüft alle 3 Minuten und nach jeder Änderung: mailguard-heal.timer)")
+
+
 def _install_units(names: list[str]) -> None:
-    import shutil
-    for name in names:
-        src = Path(MAILGUARD_HOME) / "systemd" / name
-        shutil.copyfile(src, f"/etc/systemd/system/{name}")
-    subprocess.call(["systemctl", "daemon-reload"])
+    from mailguard.heal import System
+    System(home=MAILGUARD_HOME).install_units(names)
 
 
 def _relay_setup(args) -> int:
@@ -923,19 +1004,14 @@ def _relay_setup(args) -> int:
     print(C(BOLD, "mailguard – Relay-Modus einrichten"))
     if not shutil.which("postconf"):
         print("  Postfix installieren…")
-        env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
-        subprocess.run(["sh", "-c", "echo 'postfix postfix/main_mailer_type select No configuration' | "
-                                    "debconf-set-selections"], check=False)
-        r = subprocess.run(["apt-get", "install", "-y", "-q", "--no-install-recommends", "postfix",
-                            "libsasl2-modules", "ssl-cert", "ca-certificates"], env=env)
-        if r.returncode != 0:
+        from mailguard.heal import install_postfix
+        if not install_postfix():
             fail("Installation von Postfix fehlgeschlagen")
             return 1
     ok("Postfix installiert")
     _relay_setup_dns()
-    _install_units(["mailguard-relay.service", "mailguard-relay-apply.service", "mailguard-relay-apply.path"])
-    subprocess.call(["systemctl", "enable", "--now", "mailguard-relay-apply.path"],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    _install_units(["mailguard-relay.service"])
+    _install_heal_units()
     ok("systemd-Units installiert (Konfigurationsänderungen werden automatisch an Postfix übergeben)")
     # postqueue (queue display in the dashboard) needs the postdrop group
     subprocess.call(["usermod", "-a", "-G", "postdrop", "mailguard"], stdout=subprocess.DEVNULL,
@@ -1155,6 +1231,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-password", action="store_true", help="nicht nach einem Passwort fragen")
     s.set_defaults(func=cmd_web_setup)
 
+    s = sub.add_parser("heal", help="Dienste, Postfix und DNS prüfen und reparieren (root, läuft automatisch)")
+    s.add_argument("-v", "--verbose", action="store_true", help="auch anzeigen, was in Ordnung ist")
+    s.add_argument("--deep", action="store_true", help="DNS-Einträge, Blocklisten und Zustellziele sofort mitprüfen")
+    s.set_defaults(func=cmd_heal)
+    sub.add_parser("health-record").set_defaults(func=cmd_health_record)
+
     s = sub.add_parser("relay", help="Relay-Modus (MX): einrichten, Status, Diagnose")
     rsub = s.add_subparsers(dest="action", required=True, metavar="<aktion>")
     rsub.add_parser("run", help="Relay-Dienst starten (wird von systemd genutzt)")
@@ -1195,7 +1277,7 @@ SERVICE_USER = "mailguard"
 
 def _drop_privileges(args) -> None:
     """When called as root, run as the service user so DB/log files keep the right owner."""
-    if os.geteuid() != 0 or args.command in ("update", "version", "config", "local-llm", "web-setup"):
+    if os.geteuid() != 0 or args.command in ("update", "version", "config", "local-llm", "web-setup", "heal"):
         return
     # doctor stays root: it looks at root-only things like /etc/letsencrypt and only reads
     if args.command == "relay" and args.action in ("apply", "setup", "setup-dns", "cert", "doctor"):

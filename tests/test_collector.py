@@ -377,3 +377,36 @@ def test_llm_required_leaves_mail_for_next_cycle(worker, config, db):
     assert w.process_folder("INBOX") == 2
     rows = {r["verdict"]: r for r in db.recent(5)}
     assert rows["ham"]["llm_class"] == "ham"
+
+
+def _new_copy(raw: bytes) -> bytes:
+    """The same mail delivered again: the receiving server adds a new Received line."""
+    return b"Received: from evil.example ([198.51.100.9]) by mx.test.local with ESMTP id NEW2;" \
+           b" Tue, 1 Dec 2026 10:00:00 +0000\r\n" + raw
+
+
+def test_reused_message_id_is_not_a_rescue(worker, db):
+    """A spammer who sends the same Message-ID twice must not get the second mail through (nor learned)."""
+    w = worker()
+    w.prepare_folders()
+    w.process_folder("INBOX")
+    file_spam(w, "twice@attacker.example")
+    again = _new_copy(with_message_id(load_sample("dmarc_reject_spoof.eml"), "twice@attacker.example"))
+    w.client.deliver("INBOX", again)
+    w.process_folder("INBOX")
+    row = db.recent(1)[0]
+    assert row["verdict"] == "spam" and "move:Spam" in row["action"]
+    assert w.s.learner.reputation("service@bank.example")[1] == 0
+
+
+def test_rescue_of_mails_filtered_before_the_update(worker, db):
+    """No fingerprint stored yet: same content still counts as the user moving it back."""
+    w = worker()
+    w.prepare_folders()
+    w.process_folder("INBOX")
+    uid = file_spam(w, "old@attacker.example")
+    db.conn.execute("UPDATE messages SET fingerprint=NULL")
+    db.conn.commit()
+    w.client.user_move("Spam", uid, "INBOX")
+    w.process_folder("INBOX")
+    assert db.recent(1)[0]["action"] == "learn:ham"

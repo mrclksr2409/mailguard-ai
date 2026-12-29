@@ -1,0 +1,14 @@
+[Unit]
+Description=mailguard-ai – Selbstheilung (Dienste, Postfix und DNS prüfen und reparieren)
+Documentation=https://github.com/mrclksr2409/mailguard-ai
+After=network-online.target
+Wants=network-online.target
+# schnell hintereinander gespeicherte Änderungen dürfen die Automatik nicht abschalten
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+# läuft als root: mailguard.env gehört dem Dienst-Benutzer und wird hier bewusst nicht als Umgebung geladen
+ExecStart=/opt/mailguard/venv/bin/mailguard heal
+# Installation von Postfix/unbound beim ersten Einschalten kann dauern
+TimeoutStartSec=30min

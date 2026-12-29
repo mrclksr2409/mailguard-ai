@@ -1,0 +1,12 @@
+[Unit]
+Description=mailguard-ai – Selbstheilung alle 3 Minuten
+
+[Timer]
+OnBootSec=45s
+OnUnitInactiveSec=3min
+# falls der Dienst seit dem Start noch nie lief
+OnActiveSec=1min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

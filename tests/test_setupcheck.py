@@ -29,7 +29,7 @@ DNS = {
 @pytest.fixture
 def world(monkeypatch):
     state = {"dns": dict(DNS), "units": {"postfix": "active", "mailguard-relay": "active",
-                                        "mailguard-resolv-guard.path": "active"},
+                                        "mailguard-resolv-guard.path": "active", "mailguard-heal.timer": "active"},
              "open": {("192.168.1.50", 25), (PUBLIC_IP, 25)}, "zen": ["127.0.0.10"], "spf": "pass"}
     monkeypatch.setattr(setupcheck, "postfix_installed", lambda: True)
     monkeypatch.setattr(setupcheck, "systemctl_active", lambda u: state["units"].get(u, "inactive"))
@@ -97,7 +97,7 @@ def test_wrong_a_record_mx_and_listener(world, cfg):
     world["open"] = {("127.0.0.1", 25)}
     steps = by_key(setupcheck.run(cfg))
     assert steps["name"].status == "fail" and f"mx.firma.de.  A  {PUBLIC_IP}" in steps["name"].records
-    assert steps["network"].status == "fail" and "systemctl restart postfix" in steps["network"].records
+    assert steps["network"].status == "fail" and "mailguard heal" in steps["network"].records
     assert steps["domain:firma.de"].status == "fail"
     assert "firma.de.  MX  10  mx.firma.de." in steps["domain:firma.de"].records
 

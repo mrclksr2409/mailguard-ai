@@ -424,6 +424,7 @@ journalctl -u mailguard -f            # Live-Log mit jeder Entscheidung
 | `mailguard rescan <postfach> --days N` | Mails der letzten N Tage erneut bewerten (`--force`, `--dry-run`) |
 | `mailguard test-llm [datei.eml]` | Testanfrage an die KI, misst die Dauer |
 | `mailguard local-llm --model <name>` | KI-Stufe auf ein lokales Ollama-Modell umstellen |
+| `mailguard heal [-v]` | Dienste, Postfix und DNS prüfen und reparieren (läuft automatisch, siehe [Selbstheilung](#selbstheilung)) |
 | `mailguard update [tag]` | Update (siehe unten) |
 | `mailguard backup <datei>` | Datenbank sichern |
 
@@ -434,6 +435,7 @@ Eine Mail als `.eml` erhältst du in den meisten Mailprogrammen über „Speiche
 
 Bei Phishing (oder auch Spam/Verdacht) kann mailguard benachrichtigen: Webhook (auch
 Home Assistant), ntfy, Gotify oder E-Mail – siehe Abschnitt `[notify]` der Beispielkonfiguration.
+Außerdem meldet es Störungen von mailguard selbst (siehe [Selbstheilung](#selbstheilung)).
 Benachrichtigungen enthalten nur Absender, Betreff, Score und die KI-Begründung, nie den Mailtext.
 
 ---
@@ -502,20 +504,20 @@ Internet ──25──► Postfix (postscreen, TLS, nur eigene Domains, Empfän
 
 ### Einrichten
 
-1. Im Container einmalig: `mailguard relay setup` (installiert Postfix, die Dienste
-   `mailguard-relay` und `mailguard-relay-apply` sowie einen eigenen DNS-Resolver (unbound),
-   damit Spamhaus-Abfragen funktionieren). Bei der Installation per `create-lxc.sh` kann
-   das gleich mit ausgewählt werden.
-2. Im Dashboard unter **Relay**: öffentlichen Namen (`hostname`, z. B. `mx.meine-domain.de`)
+1. Im Dashboard unter **Relay**: öffentlichen Namen (`hostname`, z. B. `mx.meine-domain.de`)
    eintragen, **Domain hinzufügen**, zuerst mit **Dry-Run**, dann **Relay aktiv** setzen.
-   Änderungen übernimmt Postfix automatisch – kein Neustart nötig.
-3. Im Router **Port 25** (TCP) auf den Container weiterleiten.
-4. Beim DNS-Anbieter: `A`-Record für `mx.meine-domain.de` auf die öffentliche IP und den
+   Den Rest erledigt mailguard selbst: Postfix, den Dienst `mailguard-relay` und einen eigenen
+   DNS-Resolver (unbound, für Spamhaus-Abfragen) installieren, starten und bei jeder Änderung
+   anpassen. Beim ersten Mal dauert das ein paar Minuten, das Ergebnis steht auf der Seite **Relay**
+   (von Hand: `mailguard relay setup`).
+2. Im Router **Port 25** (TCP) auf den Container weiterleiten.
+3. Beim DNS-Anbieter: `A`-Record für `mx.meine-domain.de` auf die öffentliche IP und den
    **MX-Record** der Domain auf `mx.meine-domain.de` setzen. Alte MX-Einträge entfernen (oder mit
    niedrigerer Priorität als Backup behalten – Mails über sie umgehen den Filter).
-5. Prüfen: **DNS prüfen** und **Zustellung testen** auf der Seite der Domain bzw.
+4. Prüfen: **Einrichtung prüfen** auf der Seite Relay (mailguard prüft DNS, Blocklisten und Zustellung
+   auch von selbst, alle 30 Minuten und nach jeder Änderung), **DNS prüfen** und **Zustellung testen** auf der Seite der Domain bzw.
    `mailguard relay check-dns` und `mailguard relay test-delivery meine-domain.de`.
-6. Optional: TLS-Zertifikat von Let's Encrypt mit `mailguard relay cert` (dafür muss kurz auch
+5. Optional: TLS-Zertifikat von Let's Encrypt mit `mailguard relay cert` (dafür muss kurz auch
    Port 80 auf den Container zeigen). Ohne eigenes Zertifikat wird ein selbstsigniertes genutzt –
    für eingehende Mails funktioniert das, ist aber nicht schön.
 
@@ -597,9 +599,32 @@ nach `allow_after_corrections` Rückholungen kommt der Absender auf die Allowlis
 dafür nur gesalzene Wort-Hashes, keine Inhalte; sie werden nach `retention_days` gelöscht.
 Abschalten: `learn_spam_address =` bzw. `learn_ham_address =` leer lassen.
 
+### Selbstheilung
+
+`mailguard heal` vergleicht alle 3 Minuten, beim Start des Containers und sofort nach jeder Änderung
+der Konfiguration, was laufen soll und was wirklich läuft (`mailguard-heal.timer` und `.path`):
+
+- **Dienste:** Relay-Filter, Postfach-Filter, Dashboard, Postfix, unbound und eine lokale KI (Ollama)
+  werden neu gestartet, wenn sie ausgefallen sind oder nicht mehr reagieren. Kommt ein Dienst dreimal
+  nicht hoch, wird er gemeldet und eine halbe Stunde später erneut versucht.
+- **Postfix:** Konfiguration aktuell? Nimmt es wirklich im Netz Mails an und nicht nur auf 127.0.0.1?
+- **DNS:** `/etc/resolv.conf` zeigt auf den eigenen Resolver. Startet unbound nicht mehr, laufen Abfragen
+  vorübergehend über den vorherigen DNS-Server, damit weiter Mails ankommen.
+- **Was mailguard nicht selbst beheben kann** (falscher MX oder A-Record, IP auf einer Blockliste, Zielserver
+  lehnt ab, KI-Tageslimit erreicht), steht mit Erklärung im Dashboard. Ist `[notify]` eingerichtet, kommt eine
+  Benachrichtigung – einmal, wenn das Problem bei der nächsten Prüfung noch besteht, und einmal, wenn es behoben ist.
+
+Dienste, die mit `systemctl disable --now …` abgeschaltet wurden, bleiben aus. Den Relay schaltet man im
+Dashboard ab (`[relay] enabled = false`). Selbstheilung ganz abschalten:
+`systemctl mask --now mailguard-heal.timer mailguard-heal.path`.
+
+Lehnt der Zielserver wegen einer Blockliste, des HELO-Namens oder fehlendem Reverse-DNS **uns** ab, behandelt
+Postfix das als vorübergehend: Mails bleiben in der Warteschlange bzw. beim Absender und gehen nicht verloren.
+
 ### Befehle
 
 ```bash
+mailguard heal -v                        # Dienste, Postfix und DNS jetzt prüfen und reparieren
 mailguard relay status                   # Dienste, Domains, Warteschlange, Quarantäne
 mailguard relay doctor                   # Einrichtung Schritt für Schritt prüfen (wie im Dashboard)
 mailguard relay check-dns [domain]       # Port 25 im Netz, Spamhaus-DNS, MX, A-Record, öffentliche IP, Reverse-DNS
@@ -633,7 +658,8 @@ mailguard update v0.2.0     # gezielt auf ein Release wechseln
 Das Update holt den Code von GitHub, sichert die Datenbank nach `/var/lib/mailguard/backups/`
 (die letzten 10 bleiben erhalten), aktualisiert die Python-Abhängigkeiten, führt
 Datenbank-Migrationen aus und startet den Dienst neu. Schlägt etwas fehl, wird automatisch die
-vorherige Version wiederhergestellt. `config.ini` und Datenbank werden **nie** überschrieben; neue
+vorherige Version wiederhergestellt. Ist schon alles aktuell, prüft und repariert der Befehl die
+Dienste. `config.ini` und Datenbank werden **nie** überschrieben; neue
 Optionen erscheinen in `config.example.ini`, und `mailguard check-config` weist auf sie hin.
 
 Releases werden als Git-Tags gepflegt (`v0.1.0`, `v0.2.0` …). Für den produktiven Einsatz ein
@@ -678,8 +704,8 @@ Tag statt `main` verwenden.
 | Viele Fehlalarme | im Dry-Run mit `mailguard recent -v` die Begründungen ansehen, Gewichte unter `[weights]` anpassen, `trusted_authserv_id` setzen |
 | KI-Antworten werden verworfen | Modell zu klein oder ohne JSON-Modus; anderes Modell wählen oder `max_output_tokens` erhöhen |
 | Dienst startet nicht | `journalctl -u mailguard -e` und `mailguard check-config` |
-| Relay: Absender bekommen „451 Service unavailable“ | `mailguard-relay` läuft nicht: `systemctl status mailguard-relay`, `journalctl -u mailguard-relay -e` |
-| Relay: von außen nicht erreichbar, `ss -ltn` zeigt nur `127.0.0.1:25` | `systemctl restart postfix` (ab dieser Version passiert das beim Einschalten automatisch) |
+| Relay: Absender bekommen „451 Service unavailable“ | `mailguard-relay` läuft nicht (wird automatisch neu gestartet: `mailguard heal -v`, `journalctl -u mailguard-relay -e`) – oder `llm_required` ist an und die KI antwortet nicht bzw. das Tageslimit ist erreicht (`mailguard relay doctor`) |
+| Relay: von außen nicht erreichbar, `ss -ltn` zeigt nur `127.0.0.1:25` | `mailguard heal -v` (passiert sonst automatisch innerhalb von 3 Minuten) |
 | Relay: Zielserver lehnt ab mit „blocked using ZEN“/Spamhaus | Die IP des Anschlusses steht auf einer Blockliste (meist PBL bei Kundenanschlüssen): auf check.spamhaus.org austragen, beim Provider eigenes Reverse-DNS setzen lassen oder Freigabe beim Zielanbieter; alternativ Port 587 mit Anmeldung |
 | Relay: Mails hängen in der Warteschlange | Dashboard → Relay zeigt den Grund; `mailguard relay test-delivery <domain>` |
 | Relay: „User unknown in relay recipient table“ | Empfänger fehlt in `mailbox_map`/`recipient_list` – oder `catchall_mailbox`/`recipients = catchall` setzen |

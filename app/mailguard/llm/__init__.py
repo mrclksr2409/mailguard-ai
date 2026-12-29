@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
+import time
 
 from mailguard.config import LLMConfig
 from mailguard.llm.base import LLMError, LLMInvalidResponse, LLMProvider, LLMResult, parse_result
@@ -68,8 +70,18 @@ class LLMGate:
         return None
 
     def classify(self, msg, stage1_reasons: list[str]) -> tuple[LLMResult | None, str]:
+        """(result, "") or (None, reason); the outcome is remembered for the health check."""
         if self.provider is None:
             return None, "KI deaktiviert"
+        result, note = self._classify(msg, stage1_reasons)
+        if self.db is not None:
+            try:
+                self.db.kv_set("llm_last", json.dumps({"ts": time.time(), "error": note if result is None else ""}))
+            except Exception as exc:  # noqa: BLE001 - only information
+                log.debug("KI-Status nicht gespeichert: %s", exc)
+        return result, note
+
+    def _classify(self, msg, stage1_reasons: list[str]) -> tuple[LLMResult | None, str]:
         with self._lock:
             reason = self._limit_reached()
         if reason:

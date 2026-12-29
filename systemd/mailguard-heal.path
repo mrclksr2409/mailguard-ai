@@ -1,0 +1,13 @@
+[Unit]
+Description=mailguard-ai – Konfigurationsänderungen sofort übernehmen (Postfix, Dienste)
+StartLimitIntervalSec=0
+
+[Path]
+PathChanged=/etc/mailguard/config.ini
+PathChanged=/etc/mailguard/mailguard.env
+# „Jetzt prüfen“ im Dashboard
+PathChanged=/var/lib/mailguard/heal.request
+Unit=mailguard-heal.service
+
+[Install]
+WantedBy=multi-user.target

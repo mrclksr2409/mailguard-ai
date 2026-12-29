@@ -19,9 +19,9 @@ from pathlib import Path
 from mailguard import __version__
 from mailguard.config import (
     CHECK_NAMES, DEFAULT_CONFIG_PATH, DEFAULT_ENV_PATH, ChecksConfig, ConfigError, GeneralConfig,
-    LLMConfig, MailboxConfig, NotifyConfig, ScoringConfig, load_config,
+    LLMConfig, MailboxConfig, NotifyConfig, ScoringConfig, env_value, load_config, temporary_env,
 )
-from mailguard.inifile import EnvEditor, IniEditor, atomic_write
+from mailguard.inifile import EnvEditor, IniEditor, atomic_write, safe_secret_name
 
 SERVICE_USER = "mailguard"
 TITLE = f"mailguard-ai {__version__} – Konfiguration"
@@ -156,21 +156,13 @@ def suggest_imap_host(username: str) -> str:
 def validate_state(ini: IniEditor, env: EnvEditor, check_secrets: bool = True):
     """Load the given INI/ENV state as if it were saved. Raises ConfigError."""
     fd, tmp = tempfile.mkstemp(prefix="mailguard-check-", suffix=".ini")
-    saved_env = {}
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(ini.text())
-        for key, value in env.items().items():
-            saved_env[key] = os.environ.get(key)
-            os.environ[key] = value
-        return load_config(tmp, check_secrets=check_secrets)
+        with temporary_env(env.items()):
+            return load_config(tmp, check_secrets=check_secrets)
     finally:
         os.unlink(tmp)
-        for key, old in saved_env.items():
-            if old is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = old
 
 
 class ConfigUI:
@@ -205,12 +197,12 @@ class ConfigUI:
         m = _ENV_REF_RE.match(value.strip())
         if not m:
             return value
-        return self.env.get(m.group(1)) or os.environ.get(m.group(1), "")
+        return self.env.get(m.group(1)) or env_value(m.group(1)) or ""
 
     def set_secret(self, section: str, key: str, env_var: str, secret: str) -> None:
         current = self.ini.get(section, key, "")
         m = _ENV_REF_RE.match(current)
-        var = m.group(1) if m else env_var
+        var = m.group(1) if m and safe_secret_name(m.group(1)) else env_var
         self.env.set(var, secret)
         self.ini.set(section, key, f"${{{var}}}")
         self.dirty = True

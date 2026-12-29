@@ -93,6 +93,15 @@ class Notifier:
             s.login(self.cfg.smtp_username, self.cfg.smtp_password)
         s.send_message(msg)
 
+    def alert(self, title: str, text: str, payload: dict) -> bool:
+        """Message about mailguard itself (problem found / solved); False if it could not be sent."""
+        try:
+            self._dispatch(title, text, payload)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Benachrichtigung (%s) fehlgeschlagen: %s", self.cfg.type, exc)
+            return False
+
     def test(self) -> None:
         """Send a test notification; raises on errors."""
         self._dispatch("mailguard: Testbenachrichtigung",

@@ -14,20 +14,37 @@ NAME = "arc"
 log = logging.getLogger(__name__)
 
 
-def _latest_sealer(msg) -> str:
+def _tags(header: str) -> dict[str, str]:
+    tags = {}
+    for part in " ".join(header.split()).split(";"):
+        k, _, v = part.strip().partition("=")
+        tags.setdefault(k.strip().lower(), v.strip().lower())
+    return tags
+
+
+def _instance(tags: dict[str, str]) -> int:
+    try:
+        return int(tags.get("i", "0"))
+    except ValueError:
+        return 0
+
+
+def _latest_sealer(msg) -> tuple[str, int]:
     best_i, best_d = -1, ""
     for header in msg.headers("ARC-Seal"):
-        tags = {}
-        for part in " ".join(header.split()).split(";"):
-            k, _, v = part.strip().partition("=")
-            tags[k.strip()] = v.strip().lower()
-        try:
-            i = int(tags.get("i", "0"))
-        except ValueError:
-            continue
-        if i > best_i:
-            best_i, best_d = i, tags.get("d", "")
-    return best_d
+        tags = _tags(header)
+        if _instance(tags) > best_i:
+            best_i, best_d = _instance(tags), tags.get("d", "")
+    return best_d, best_i
+
+
+def _sealed_dmarc_pass(msg, instance: int) -> bool:
+    """Did the newest sealer itself see DMARC pass (its ARC-Authentication-Results)?"""
+    for header in msg.headers("ARC-Authentication-Results"):
+        tags = _tags(header)
+        if _instance(tags) == instance:
+            return tags.get("dmarc", "").split(" ")[0] == "pass"
+    return False
 
 
 def check(msg, ctx: CheckContext) -> CheckResult:
@@ -48,9 +65,10 @@ def check(msg, ctx: CheckContext) -> CheckResult:
             log.debug("ARC-Prüfung fehlgeschlagen: %s", exc)
             cv = "temperror"
 
-    sealer = _latest_sealer(msg)
-    ctx.state["arc"] = {"result": cv, "sealer": sealer}
+    sealer, instance = _latest_sealer(msg)
     trusted = {org_domain(s) for s in ctx.config.checks.trusted_arc_sealers}
+    ctx.state["arc"] = {"result": cv, "sealer": sealer, "trusted": org_domain(sealer) in trusted,
+                        "dmarc_pass": _sealed_dmarc_pass(msg, instance)}
     dmarc = ctx.state.get("dmarc") or {}
 
     if cv != "pass":

@@ -2,6 +2,18 @@
 
 ## Unveröffentlicht
 
+- **Selbstheilung:** Neuer Befehl `mailguard heal`, der alle 3 Minuten, beim Booten und nach jeder Konfigurationsänderung läuft (`mailguard-heal.timer`/`.path`, werden bei Installation und Update automatisch eingerichtet). Er startet ausgefallene oder nicht reagierende Dienste neu (Filter, Relay, Dashboard, Postfix, unbound, Ollama), erkennt ein Postfix, das nur auf 127.0.0.1 lauscht, und hält DNS am Laufen
+- **Relay einschalten genügt:** Postfix, unbound und die Dienste werden nach dem Speichern im Dashboard von selbst installiert und gestartet – `mailguard relay setup` ist nicht mehr nötig
+- **Störungsmeldungen:** Falsche DNS-Einträge, Blocklisten, abgelehnte Zustellung, KI-Ausfall oder erreichtes Tageslimit stehen im Dashboard und kommen über `[notify]` als Benachrichtigung – einmal bei der Störung, einmal wenn sie behoben ist
+- Startet unbound nicht mehr, laufen DNS-Abfragen vorübergehend über den vorherigen Server und danach wieder über unbound
+- Lehnt der Zielserver die IP von mailguard ab (Blockliste, HELO, Reverse-DNS), werden Mails aufgeschoben statt mit 550 abgewiesen
+- Beim Mailanbieter neu angelegte Adressen werden nach Minuten statt erst nach Stunden angenommen
+- Ein abgebrochener Postfix-Neustart wird beim nächsten Lauf nachgeholt
+- `mailguard update` installiert neu, wenn das installierte Programm nicht zum Quellcode passt, räumt alte Build-Reste weg und prüft die Dienste auch dann, wenn alles aktuell ist
+- Einrichtungsprüfung: neuer Schritt „KI-Bewertung“ (letzter Fehler, Tageslimit)
+- **Sicherheit:** Werte aus `mailguard.env` landen nicht mehr in der Umgebung von Befehlen, die als root laufen (vorher konnte der Dienst-Benutzer darüber root werden); Zeilenumbrüche in `config.ini` können keine Postfix-Einstellungen mehr einschleusen
+- **Sicherheit:** Die Allowlist und gute Reputation gelten ohne DMARC nur noch, wenn SPF oder DKIM zur Absender-Domain passen; ARC nur von vertrauenswürdigen Weiterleitern, die DMARC pass bestätigen
+- **Sicherheit:** Eine zweite Mail mit der Message-ID einer schon aussortierten gilt nicht mehr als „vom Nutzer zurückgeholt“
 - **KI für jede Mail:** Neue Option `llm_scope` in `[scoring]` – `grayzone` (wie bisher), `not_spam` (alles, was Stufe 1 nicht schon als Spam aussortiert, also auch Mails, die die technischen Prüfungen bestanden haben) oder `all`. Ersetzt `llm_on_grayzone_only`, die alte Option wird weiter gelesen und beim Speichern im Dashboard/Menü entfernt
 - **Keine Mail ohne KI-Urteil:** Neue Option `llm_required`. Kann die KI eine Mail nicht bewerten (Fehler, Zeitüberschreitung, Tageslimit), lehnt der Relay sie vorläufig mit 451 ab (Absender stellt später erneut zu), der Postfach-Modus lässt sie bis zum nächsten Durchlauf liegen. Domains im Dry-Run stellen trotzdem zu; was Stufe 1 schon als Spam einstuft, wird nie zurückgehalten
 - **Dashboard neu auf Tabler** (Admin-Template, MIT): Seitenleiste mit neu geordnetem Menü (Mails, Postfächer, Relay, Lernen, Einstellungen, Dienst & Log), Karten und Tabellen im Tabler-Stil, Ergebnis-Balken der letzten 7 Tage, Bestätigungsdialoge beim Löschen, Hell/Dunkel-Umschalter, Handy-Menü. Neue Seiten `/mailboxes`, `/lists`, `/relay/settings`; Einstellungen als Reiter unter `/settings/<abschnitt>`. Tabler liegt im Paket (`app/mailguard/static/tabler`, Aktualisieren mit `scripts/update-tabler.sh`) – kein CDN, funktioniert offline im LAN
